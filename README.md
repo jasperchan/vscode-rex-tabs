@@ -1,5 +1,7 @@
 # Rex Tabs for VS Code
 
+<img src="icon.png" alt="" width="96" align="right">
+
 Unofficial. Shows a [Rex](https://www.superlogical.com/rex) session in VS Code: each pane of the
 session opens as a VS Code terminal, and the session's tabs sit in the status bar.
 

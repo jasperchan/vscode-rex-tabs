@@ -4,6 +4,7 @@
   "description": "Unofficial. Shows a Rex session in VS Code: each pane opens as a VS Code terminal, and the session's tabs sit in the status bar.",
   "version": "0.2.5",
   "publisher": "local",
+  "icon": "icon.png",
   "private": true,
   "engines": {
     "vscode": "^1.80.0"
