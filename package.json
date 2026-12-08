@@ -2,8 +2,8 @@
   "name": "rex-tabs",
   "displayName": "Rex Tabs",
   "description": "Unofficial. Shows a Rex session in VS Code: each pane opens as a VS Code terminal, and the session's tabs sit in the status bar.",
-  "version": "0.2.5",
-  "publisher": "local",
+  "version": "0.3.0",
+  "publisher": "jasperchan",
   "icon": "icon.png",
   "private": true,
   "engines": {
@@ -13,6 +13,10 @@
     "Other"
   ],
   "main": "./extension.js",
+  "scripts": {
+    "test": "node test/core-unit.js && node test/rexlink-unit.js",
+    "package": "vsce package"
+  },
   "activationEvents": [
     "onStartupFinished"
   ],
@@ -151,5 +155,8 @@
     "tabs",
     "panes",
     "sessions"
-  ]
+  ],
+  "devDependencies": {
+    "@vscode/vsce": "4.1.1"
+  }
 }

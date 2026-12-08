@@ -1,0 +1,10 @@
+# Everything the installed extension does not need. What ships: package.json, extension.js,
+# core.js, rexlink.js, icon.png, README.md, LICENSE and THIRD-PARTY-NOTICES.md.
+.github/**
+.gitignore
+.vscodeignore
+design/**
+test/**
+PROTOCOL-NOTES.md
+package-lock.json
+*.vsix

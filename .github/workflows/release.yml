@@ -1,0 +1,51 @@
+name: Release
+
+# Pushing a tag such as v0.3.0 tests the code, builds the VSIX and publishes it as a GitHub release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Build and publish to GitHub Releases
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # to create the release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - name: Check that the tag matches the version in package.json
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::tag $TAG does not match package.json version $version"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Build the VSIX
+        run: |
+          npx vsce package --out "rex-tabs-$VERSION.vsix"
+          shasum -a 256 "rex-tabs-$VERSION.vsix" > "rex-tabs-$VERSION.vsix.sha256"
+          npx vsce ls
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # A version with a suffix (v0.4.0-rc.1) is published as a pre-release.
+          flags=()
+          case "$TAG" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$TAG" "rex-tabs-$VERSION.vsix" "rex-tabs-$VERSION.vsix.sha256" \
+            --repo "$GITHUB_REPOSITORY" --title "Rex Tabs $VERSION" --generate-notes --verify-tag "${flags[@]}"

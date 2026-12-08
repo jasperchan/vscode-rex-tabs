@@ -8,7 +8,8 @@ session opens as a VS Code terminal, and the session's tabs sit in the status ba
 This is a community project. It is not affiliated with or endorsed by Superlogical, who make Rex.
 It is a client for a Rex server you already run; it contains no part of Rex.
 
-**Status: early.** It is not on the VS Code Marketplace or Open VSX yet. It has been run on macOS
+**Status: early.** It is not on the VS Code Marketplace or Open VSX yet; install it from a
+[GitHub release](https://github.com/jasperchan/vscode-rex-tabs/releases). It has been run on macOS
 against Rex 1.0.1 (server API revision 31). The Linux socket locations follow Rex's documentation
 and have not been tried. Windows and Rex servers on other machines are not supported.
 
@@ -55,14 +56,24 @@ owned by a larger client can look wrongly wrapped until you type in it.
 - Rex 1.0.1 or newer, with its server running on this machine
 - VS Code 1.80 or newer
 
-## Trying it from source
+## Install
+
+Download `rex-tabs-<version>.vsix` from the
+[latest release](https://github.com/jasperchan/vscode-rex-tabs/releases/latest), then:
+
+```sh
+code --install-extension rex-tabs-<version>.vsix
+```
+
+or use **Extensions: Install from VSIX…** in the Command Palette. Then run
+**Rex: Link Workspace to a Rex Session…**. Each release also carries a `.sha256` file for the package.
+
+To run it from source instead:
 
 ```sh
 git clone https://github.com/jasperchan/vscode-rex-tabs
 code --extensionDevelopmentPath="$PWD/vscode-rex-tabs" path/to/a/project
 ```
-
-Then run **Rex: Link Workspace to a Rex Session…** from the Command Palette.
 
 ## Commands
 
@@ -100,7 +111,7 @@ tab in the linked session.
 
 ## Development
 
-Plain JavaScript, no dependencies, no build step. `extension.js` is everything that touches VS
+Plain JavaScript, no runtime dependencies, no build step. `extension.js` is everything that touches VS
 Code, `core.js` is logic that needs neither VS Code nor Rex, and `rexlink.js` is the client for the
 Rex server. `PROTOCOL-NOTES.md` records the server behaviour the client relies on, as observed.
 
@@ -113,6 +124,16 @@ node test/reload/launch.js    # window reload and extension host restart, with r
 
 The last two open a throwaway VS Code profile and need a running Rex server; they create and
 remove their own sessions. `VSCODE_BIN` sets the editor binary (default: the macOS app).
+
+Packaging uses the official `vsce` tool, the only development dependency (Node 22 or newer):
+
+```sh
+npm ci --ignore-scripts
+npm run package               # writes rex-tabs-<version>.vsix
+```
+
+Every push runs the unit tests on Linux and macOS and builds the package. Pushing a tag that
+matches the version in `package.json` (`v0.3.0`) publishes that package as a GitHub release.
 
 ## Credits and licence
 
