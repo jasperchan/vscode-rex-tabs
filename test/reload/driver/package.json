@@ -1,0 +1,11 @@
+{
+  "name": "rex-tabs-reload-driver",
+  "displayName": "Rex Tabs reload test driver (never published)",
+  "version": "0.0.1",
+  "publisher": "test",
+  "private": true,
+  "engines": { "vscode": "^1.80.0" },
+  "main": "./extension.js",
+  "activationEvents": ["onStartupFinished"],
+  "extensionKind": ["ui"]
+}

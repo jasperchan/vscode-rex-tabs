@@ -1,0 +1,154 @@
+{
+  "name": "rex-tabs",
+  "displayName": "Rex Tabs",
+  "description": "Unofficial. Shows a Rex session in VS Code: each pane opens as a VS Code terminal, and the session's tabs sit in the status bar.",
+  "version": "0.2.5",
+  "publisher": "local",
+  "private": true,
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "extensionKind": [
+    "ui"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Rex Tabs opens terminals, and VS Code does not start any terminal in a workspace you have not trusted."
+    },
+    "virtualWorkspaces": {
+      "supported": "limited",
+      "description": "A virtual workspace has no folder on this machine, so new Rex sessions and tabs start in your home directory."
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "rexTabs.link",
+        "title": "Link Workspace to a Rex Session…",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.unlink",
+        "title": "Unlink Workspace from Its Rex Session",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.newTab",
+        "title": "New Tab",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.openPane",
+        "title": "Open a Pane…",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.closePane",
+        "title": "Close the Focused Pane",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.menu",
+        "title": "Session Actions…",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.reconnect",
+        "title": "Reconnect",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.showLog",
+        "title": "Show Log",
+        "category": "Rex"
+      }
+    ],
+    "terminal": {
+      "profiles": [
+        {
+          "id": "rexTabs.profile",
+          "title": "Rex",
+          "icon": "terminal"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Rex Tabs",
+      "properties": {
+        "rexTabs.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show the linked Rex session in this window. Nothing appears until a workspace is linked to a session, with **Rex: Link Workspace to a Rex Session…** or with `#rexTabs.autoLink#`."
+        },
+        "rexTabs.autoLink": {
+          "type": "string",
+          "enum": [
+            "off",
+            "on"
+          ],
+          "enumDescriptions": [
+            "Link a workspace to a Rex session only when you run the Link command.",
+            "When a workspace with no link opens, link it to the Rex session named after its folder, creating that session if there is none. If a session has that name but none of its panes is in the folder, you are asked first. Not done in remote windows, because the Rex server is the one on this computer."
+          ],
+          "default": "off",
+          "markdownDescription": "Whether a workspace is linked to a Rex session without being asked."
+        },
+        "rexTabs.sessionLabel": {
+          "type": "string",
+          "default": "${workspaceFolderBasename}",
+          "markdownDescription": "The label given to a Rex session this extension creates. `${workspaceFolderBasename}` is the folder's name and `${parentFolderBasename}` the name of the folder above it, so `code/${workspaceFolderBasename}` keeps these sessions apart from ones you name by hand. An existing session is never renamed."
+        },
+        "rexTabs.restorePanes": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "When a window opens, reopen the Rex panes it was showing last time, as long as they still exist in Rex."
+        },
+        "rexTabs.paneLocation": {
+          "type": "string",
+          "enum": [
+            "editor",
+            "panel"
+          ],
+          "enumDescriptions": [
+            "Open Rex panes as terminal tabs in the editor area.",
+            "Open Rex panes in the terminal panel."
+          ],
+          "default": "editor",
+          "markdownDescription": "Where a Rex pane opens when you click its tab in the status bar."
+        },
+        "rexTabs.serverSocket": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "markdownDescription": "The Rex server's socket, as a path or a `unix://` address. Leave empty to use this machine's default. Keystrokes and terminal output go through this socket, so it can be set in user settings only, never by a workspace, and it is not synced between machines.",
+          "ignoreSync": true
+        }
+      }
+    }
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jasperchan/vscode-rex-tabs.git"
+  },
+  "bugs": {
+    "url": "https://github.com/jasperchan/vscode-rex-tabs/issues"
+  },
+  "homepage": "https://github.com/jasperchan/vscode-rex-tabs#readme",
+  "keywords": [
+    "rex",
+    "terminal",
+    "multiplexer",
+    "tabs",
+    "panes",
+    "sessions"
+  ]
+}
