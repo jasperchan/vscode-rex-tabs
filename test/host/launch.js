@@ -12,6 +12,17 @@
  *
  * VSCODE_BIN overrides the editor binary (default: the macOS app).
  * REX_TABS_TEST_KEEP=<directory> keeps each phase's log, and what the extension logged, there.
+ *
+ * The Rex app attaches to every session by itself, these included. By default nothing here can
+ * make it react: bells, progress reports and notifications are handed to the extension directly,
+ * and "rex open" is aimed at the test window. Two variables, passed on to run.js, add the checks
+ * that can (see run.js):
+ *   REX_TABS_TEST_LIVE_EVENTS=1   a real bell, progress report and OSC 9 notification in a terminal
+ *   REX_TABS_TEST_OWNER_ROUTE=1   "rex open" without -C, which Rex sends to the terminal's owner
+ *
+ * REX_TABS_TEST_TAG=<word> puts the word into the names of the scratch folders, and so of the sessions
+ * ("rexlink-test-<word>-host", "rexlink-test-<word>-samename"): two checkouts can then run this test
+ * against one Rex server at the same time without removing each other's sessions.
  */
 const { spawn } = require('child_process')
 const fs = require('fs')
@@ -25,11 +36,12 @@ const BIN = process.env.VSCODE_BIN || '/Applications/Visual Studio Code.app/Cont
 const KEEP = process.env.REX_TABS_TEST_KEEP || ''
 const DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'rex-tabs-host-'))
 // The extension can name a session "<folder>" or "<parent>/<folder>": both start with a scratch prefix here.
-const WORKSPACE = path.join(DIR, 'rexlink-test-host-parent', 'rexlink-test-host')
-const WORKSPACE_SAMENAME = path.join(DIR, 'rexlink-test-same-parent', 'rexlink-test-samename')
+const TAG = process.env.REX_TABS_TEST_TAG ? `${process.env.REX_TABS_TEST_TAG}-` : ''
+const WORKSPACE = path.join(DIR, `rexlink-test-${TAG}host-parent`, `rexlink-test-${TAG}host`)
+const WORKSPACE_SAMENAME = path.join(DIR, `rexlink-test-${TAG}same-parent`, `rexlink-test-${TAG}samename`)
 const ELSEWHERE = path.join(DIR, 'elsewhere')
-const SCRATCH_PREFIXES = ['rexlink-test-host', 'rexlink-test-same']
-const TIMEOUT_MS = { 1: 240000, 2: 120000, 3: 90000 }
+const SCRATCH_PREFIXES = [`rexlink-test-${TAG}host`, `rexlink-test-${TAG}same`]
+const TIMEOUT_MS = { 1: 300000, 2: 120000, 3: 90000 }
 
 const isScratch = (label) => typeof label === 'string' && SCRATCH_PREFIXES.some((p) => label.startsWith(p))
 const short = (id) => String(id).replace(/^(\w+):.*(.{6})$/, '$1:…$2')
@@ -163,7 +175,8 @@ function keep() {
   for (const d of [WORKSPACE, WORKSPACE_SAMENAME, ELSEWHERE, path.join(DIR, 'user-data', 'User')]) fs.mkdirSync(d, { recursive: true })
   fs.writeFileSync(
     path.join(DIR, 'user-data', 'User', 'settings.json'),
-    JSON.stringify({ 'rexTabs.autoLink': 'on', 'terminal.integrated.defaultProfile.osx': 'Rex', 'terminal.integrated.defaultProfile.linux': 'Rex', 'telemetry.telemetryLevel': 'off', 'update.mode': 'none', 'window.restoreWindows': 'none', 'workbench.startupEditor': 'none', 'extensions.autoUpdate': false }, null, 2),
+    // claudeCode.autoConnect "on": the test profile has no Claude Code extension, so the default, "auto", would set nothing.
+    JSON.stringify({ 'rexTabs.autoLink': 'on', 'rexTabs.claudeCode.autoConnect': 'on', 'terminal.integrated.defaultProfile.osx': 'Rex', 'terminal.integrated.defaultProfile.linux': 'Rex', 'telemetry.telemetryLevel': 'off', 'update.mode': 'none', 'window.restoreWindows': 'none', 'workbench.startupEditor': 'none', 'extensions.autoUpdate': false }, null, 2),
   )
   let ok = true
   const phase = async (n, workspace) => {

@@ -2,7 +2,7 @@
   "name": "rex-tabs",
   "displayName": "Rex Tabs",
   "description": "Unofficial. Shows a Rex session in VS Code: each pane opens as a VS Code terminal, and the session's tabs sit in the status bar.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "jasperchan",
   "icon": "icon.png",
   "private": true,
@@ -128,6 +128,34 @@
           ],
           "default": "editor",
           "markdownDescription": "Where a Rex pane opens when you click its tab in the status bar."
+        },
+        "rexTabs.notifications": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "markdownDescription": "Show a VS Code notification when a program in a Rex pane asks for one with the terminal sequences OSC 9 or OSC 777, as a coding assistant does when it has finished or needs an answer. Only the window that owns the pane shows it (the window where the pane was last used), and not while the pane's terminal is the one in front in the focused window. VS Code does not say whether the terminal panel is open, so for a pane there that means the few seconds after you typed in it. The notification holds text the program chose, shortened and shown as plain text, and a **Show Terminal** button. The Rex app on the same computer may show a notification of its own for the same request. User settings only."
+        },
+        "rexTabs.remoteControl": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "markdownDescription": "Let programs ask this window to open links and files, which is what `rex open` does when it is run in a pane this window owns. When on, Rex Tabs opens `http`, `https` and `mailto` links with VS Code's own link opener, and opens files that exist on this computer in the editor. It does so only for programs that run as your user on this computer, and it refuses every other kind of link, such as `ssh:` or `vscode:`. When off, every such request is refused and the program is told to turn this setting on. It can be set in user settings only, never by a workspace."
+        },
+        "rexTabs.claudeCode.autoConnect": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "on",
+            "off"
+          ],
+          "enumDescriptions": [
+            "Set the variable only when the Claude Code extension is installed and enabled in this VS Code.",
+            "Always set the variable.",
+            "Never set the variable."
+          ],
+          "default": "auto",
+          "scope": "application",
+          "markdownDescription": "Whether the panes Rex Tabs creates start with the environment variable `CLAUDE_CODE_AUTO_CONNECT_IDE=true`. With it, Claude Code started in such a pane connects to the VS Code window that has the pane's folder open, as it does in VS Code's own terminal: it then shows its changes in VS Code's diff viewer, and sends the editor's selection and the active file's path with each prompt. The variable overrides Claude Code's own auto-connect setting inside these panes, and it stays with a pane when the pane is later used from another Rex client. It is set only for a folder on this computer, and never in panes made by the Rex app or the `rex` command. User settings only."
         },
         "rexTabs.serverSocket": {
           "type": "string",

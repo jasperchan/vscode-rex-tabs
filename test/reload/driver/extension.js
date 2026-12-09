@@ -65,6 +65,8 @@ async function main() {
     // the last terminal goes to a second editor group, as when a tab is dragged or split to the side
     await vscode.commands.executeCommand('workbench.action.moveEditorToNextGroup')
     await sleep(2000)
+    // Typing in a terminal makes it this window's own. The first terminal of a new session is nobody's until then.
+    await typeInto('before-reload')
     dump('three terminals open')
     await handOver(1)
     fs.writeFileSync(file('stage'), '2')
@@ -83,9 +85,10 @@ async function main() {
     fs.writeFileSync(file('stage'), '3b')
     await sleep(7000)
     dump('after the extension host restart')
+    await handOver(4) // nothing typed yet: launch.js looks at who owns the terminals
     await typeInto('after-restart')
     dump('end')
-    fs.writeFileSync(file('ready4'), '')
+    fs.writeFileSync(file('ready5'), '')
   }
 }
 

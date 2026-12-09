@@ -4,9 +4,13 @@
  * VS Code loads this file through --extensionTestsPath and calls run(). See launch.js.
  *
  * Phase 1: a fresh workspace with autoLink on gets its own session and a terminal; typing reaches
- *          Rex and output comes back; a new tab opens; a tab closed in Rex closes here. Then: a
- *          program that exits, a split tab, the extension switched off and on again, a dropped
- *          connection, and unlinking and linking again by ID.
+ *          Rex and output comes back; a new tab opens; a tab closed in Rex closes here. Then: the
+ *          Claude Code variable in new terminals, the actions the window declares, "rex open"
+ *          with Remote Control off and on, bell and progress marks, notifications, a terminal
+ *          hidden behind a file's tab, a program's status icon, a program that exits, flow control during a small
+ *          flood, a split tab, the extension switched off and on again, a free terminal that comes to the
+ *          front, terminals another client took that must stay with it, a dropped connection,
+ *          and unlinking and linking again by ID.
  * Phase 2: the same workspace opened again is linked to its session again and gets a terminal back
  *          by itself; when the session is destroyed in Rex, the terminals close and the link is
  *          forgotten.
@@ -21,6 +25,13 @@
  * are gone when the window opens again. Phase 2 gets back in through autoLink (the session has a
  * terminal in this folder), not through the saved link. Reopening terminals from the saved list is
  * tested inside one window instead, by switching the extension off and on again in phase 1.
+ *
+ * The Rex app attaches to every session by itself, this suite's included. So nothing here rings a
+ * bell or prints a notification in a terminal: such events are handed to the controller as Rex
+ * would send them (blockEvent), and "rex open" is aimed at this window with -C. Two variables add
+ * the checks that may make the Rex app on the same computer react:
+ *   REX_TABS_TEST_LIVE_EVENTS=1   a real bell, progress report and OSC 9 notification
+ *   REX_TABS_TEST_OWNER_ROUTE=1   "rex open" without -C, which Rex sends to the terminal's owner
  */
 const vscode = require('vscode')
 const fs = require('fs')
@@ -37,6 +48,7 @@ const EXT_LOG = path.join(DIR, `phase${PHASE}.ext.log`) // what the extension wr
 const HANDOFF = path.join(DIR, 'handoff.json') // phase 1 -> phase 2
 const SAMENAME = path.join(DIR, 'samename.json') // launch.js -> phase 3: the session it made
 const PRESET = { columns: 97, rows: 31 } // a terminal size no VS Code tab has by chance
+const TAG = process.env.REX_TABS_TEST_TAG ? `${process.env.REX_TABS_TEST_TAG}-` : '' // part of the scratch names, see launch.js
 const SHELL = '(zsh|bash|fish|sh)' // the programs a new terminal is expected to run ("shell" is the extension's name for a terminal whose program it does not know yet)
 
 const failed = []
@@ -125,7 +137,7 @@ async function scenario(S, name, work) {
 
 /**
  * Note what VS Code tells each terminal about its size, and how the terminal then attaches, without
- * changing what the extension does with it. The "viewer sizing" scenarios report these notes.
+ * changing what the extension does with it. The two "restored terminals" scenarios report these notes.
  */
 function watchPtys(c) {
   const fmt = (d) => (d ? `${d.columns}x${d.rows}` : 'no size')
@@ -225,6 +237,39 @@ function emulatorSize(pty) {
   })
 }
 
+/** Where VS Code's own emulator has its cursor, as [row, column], asked of the emulator itself (see emulatorSize). */
+function emulatorCursor(pty) {
+  return new Promise((resolve) => {
+    const forward = pty.handleInput
+    const done = (value) => {
+      clearTimeout(timer)
+      delete pty.handleInput
+      resolve(value)
+    }
+    const timer = setTimeout(() => done(null), 5000)
+    pty.handleInput = (data) => {
+      const m = /\x1b\[(\d+);(\d+)R/.exec(data)
+      if (m) done([Number(m[1]), Number(m[2])])
+      else forward.call(pty, data)
+    }
+    pty._write.fire('\x1b[6n')
+  })
+}
+
+/** The end of a terminal's `format` output as Rex itself has it. Read from the end, since all of it may not fit one reply. */
+async function formatEnd(link, sessionId, blockId, args) {
+  const first = await link.blockCall(sessionId, blockId, 'format', { ...args, max_bytes: 983040 })
+  if (first.id === undefined || first.eof === true) return first.content || ''
+  let offset = Math.max(Buffer.byteLength(first.content), first.total - 16384)
+  let text = ''
+  for (;;) {
+    const part = await link.blockCall(sessionId, blockId, 'blob_read', { id: first.id, offset, max_bytes: 983040 })
+    text += part.data
+    if (part.eof !== false || !part.data) return text
+    offset += Buffer.byteLength(part.data)
+  }
+}
+
 async function roundTrip(pty, tag, a, b) {
   const want = `${tag}-${a * b}`
   pty.terminal.sendText(`echo ${tag}-$((${a}*${b}))`)
@@ -234,6 +279,61 @@ async function roundTrip(pty, tag, a, b) {
 
 function setEnabled(S, value) {
   return vscode.workspace.getConfiguration().update(`${S.NS}.enabled`, value, vscode.ConfigurationTarget.Global)
+}
+
+/** Set one of the extension's settings in the user settings; undefined puts it back to its default. */
+async function setSetting(S, key, value) {
+  await vscode.workspace.getConfiguration().update(`${S.NS}.${key}`, value, vscode.ConfigurationTarget.Global)
+  const want = value === undefined ? vscode.workspace.getConfiguration(S.NS).inspect(key).defaultValue : value
+  await waitFor(`the setting ${key} to read ${JSON.stringify(want)}`, 5000, () => S.c.cfg(key) === want)
+}
+
+/**
+ * Put a recorder in place of a member of one of the controller's two seams (c.opener, c.ui), so
+ * that the test sees what the extension would have opened or shown, and nothing is. `answer` is
+ * what the recorder returns, or a function that makes it; restore() puts the real member back.
+ */
+function record(obj, key, answer) {
+  const real = obj[key]
+  const calls = []
+  obj[key] = (...args) => {
+    calls.push(args)
+    return typeof answer === 'function' ? answer(...args) : answer
+  }
+  return {
+    calls,
+    restore: () => {
+      obj[key] = real
+    },
+  }
+}
+
+/**
+ * client.perform, sent by the outside client to this window's own client ID, so the request can
+ * reach no other client. Resolves with {res, took} or {err, took}.
+ */
+async function perform(S, action, args, extra) {
+  const started = Date.now()
+  try {
+    const res = await S.other.call('client.perform', { client_id: S.c.link.clientId, action, args, ...(extra || {}) }, { timeoutMs: 8000 })
+    return { res, took: Date.now() - started }
+  } catch (err) {
+    return { err, took: Date.now() - started }
+  }
+}
+
+/**
+ * Hand the controller a terminal's event as Rex would send it. Nothing is printed or rung in the
+ * terminal, so the Rex app, which is attached to the same session, has nothing to react to.
+ */
+function blockEvent(S, blockId, name, data) {
+  S.c.onEvent({ type: 'session_event', sessionId: S.sessionId, event: { type: 'block_event' }, blockId, name, data })
+}
+
+/** Close a tab in Rex that a scenario made for itself, and wait for its VS Code terminal to go. */
+async function closeInRex(S, blockId) {
+  await S.other.call('block.close', { session_id: S.sessionId, block_id: blockId }).catch(() => {})
+  await waitFor(`the terminal of ${short(blockId)} to close`, 10000, () => !S.c.ptys.has(blockId) && !S.c.pane(blockId))
 }
 
 /** Run "New Tab" and wait for the terminal it opens. */
@@ -281,13 +381,17 @@ async function ensureSecond(S) {
 }
 
 /**
- * Viewer sizing, observed and not asserted. `ids` are terminals that were just restored into the
- * same place (one editor group, or the panel), so all but one are behind another. For each: what
- * VS Code told it about its size, whether it attached as owner or viewer, and what size and owner
- * Rex reports. Then the ones behind are shown, and looked at again. `behind` says in words where
- * they were; `noneInFront` that not even one of them was visible.
+ * Sizing and ownership of restored terminals, observed and not asserted. `ids` are terminals that
+ * were just restored into the same place (one editor group, or the panel), so all but one are
+ * behind another. For each: what VS Code told it about its size, whether it attached as owner or
+ * viewer, and what size and owner Rex reports. Then the ones behind are shown, and looked at again.
+ * `behind` says in words where they were; `noneInFront` that not even one of them was visible.
+ *
+ * A restored tab takes its Rex terminal back if the terminal was this window's before and nobody
+ * owns it now. For a tab VS Code has not laid out it does so without sending a size, so the
+ * terminal is expected to keep the size it had until the tab is shown.
  */
-async function observeViewerSizing(S, when, ids, preset, { behind, noneInFront }) {
+async function observeRestoredSizing(S, when, ids, preset, { behind, noneInFront }) {
   const { c, other } = S
   const me = () => (c.link ? c.link.clientId : null)
   const who = (owner) => (owner == null ? 'nobody' : owner === me() ? 'this window' : `another client (${short(owner)})`)
@@ -302,7 +406,7 @@ async function observeViewerSizing(S, when, ids, preset, { behind, noneInFront }
   const tabs = []
   for (const g of vscode.window.tabGroups.all) for (const t of g.tabs) if (t.input instanceof vscode.TabInputTerminal) tabs.push({ label: t.label, shown: t.isActive, column: g.viewColumn })
   const active = c.activeBlock()
-  say(`viewer sizing (${when}): preset from outside to ${preset ? dims(preset) : '(nothing)'} with no owner; terminal tabs in order: ${tabs.map((t) => `"${t.label}" ${t.shown ? 'shown' : 'background'} in column ${t.column}`).join(', ') || 'none'}; active terminal: ${active ? short(active) : 'none'}`)
+  say(`restored terminals (${when}): preset from outside to ${preset ? dims(preset) : '(nothing)'} with no owner; terminal tabs in order: ${tabs.map((t) => `"${t.label}" ${t.shown ? 'shown' : 'background'} in column ${t.column}`).join(', ') || 'none'}; active terminal: ${active ? short(active) : 'none'}`)
   // Editor tabs are in the order the terminals were restored. Without them (the panel), the active terminal is the one shown.
   const isShown = (id, i) => !noneInFront && (tabs.length === ids.length ? tabs[i].shown : id === active)
   const background = []
@@ -316,7 +420,7 @@ async function observeViewerSizing(S, when, ids, preset, { behind, noneInFront }
   for (const r of background) {
     const took = r.size.owner != null && r.size.owner === me()
     const resized = !!preset && (r.size.columns !== preset.columns || r.size.rows !== preset.rows)
-    say(`  => ${short(r.id)}, ${behind}: ${took ? 'TOOK ownership of its Rex terminal' : 'did not take ownership'}; the Rex terminal ${resized ? `WAS RESIZED to ${r.size.columns}x${r.size.rows}` : 'kept its size'}`)
+    say(`  => ${short(r.id)}, ${behind}: ${took ? 'took its Rex terminal back, as a tab does whose terminal was this window\'s before and is nobody\'s now' : 'DID NOT TAKE its Rex terminal back'}; the Rex terminal ${resized ? `WAS RESIZED to ${r.size.columns}x${r.size.rows}` : 'kept its size'}`)
     await vscode.commands.executeCommand(`${S.NS}.openPane`, r.id)
     await sleep(2000)
     const after = await look(r.id)
@@ -330,7 +434,7 @@ async function phase1(S) {
   const c = S.c
   const linked = await scenario(S, 'a fresh workspace gets its own session and a terminal', async () => {
     await waitFor('the workspace to be linked to a new session', 20000, () => c.status === 'ready' && c.sessionId && c.view)
-    assert.strictEqual(c.view.label, 'rexlink-test-host', 'session is named after the folder')
+    assert.strictEqual(c.view.label, `rexlink-test-${TAG}host`, 'session is named after the folder')
     say(`linked: ${c.sessionId} label=${c.view.label}`)
     S.sessionId = c.sessionId
 
@@ -371,6 +475,59 @@ async function phase1(S) {
       say(`status bar: ${bar(c)}`)
       await waitFor(`the terminal tab to be named after the program (it is "${first.terminal.name}")`, 8000, () => new RegExp(`^${SHELL}$`).test(first.terminal.name))
       say(`terminal tab: "${first.terminal.name}"`)
+    })
+
+    await scenario(S, 'terminals made here carry the Claude Code variable', async () => {
+      await baseline(S)
+      // Typed is "${CLAUDE_CODE_AUTO_CONNECT_IDE:-unset}"; "tag=true" and "tag=unset" can only be the shell's output.
+      const probe = async (pty, tag) => {
+        pty.terminal.sendText(`echo ${tag}=\${CLAUDE_CODE_AUTO_CONNECT_IDE:-unset}`)
+        const seen = await waitFor(`the shell of ${short(pty.blockId)} to print ${tag}=true or ${tag}=unset`, 15000, () => new RegExp(`${tag}=(true|unset)`).exec(pty.recent))
+        return seen[1]
+      }
+      const made = []
+      try {
+        assert.strictEqual(c.cfg('claudeCode.autoConnect'), 'on', 'launch.js switched the setting on before the session was created')
+        assert.strictEqual(await probe(S.first, 'aci1'), 'true', 'the terminal the session was created with has the variable')
+        const tab = await newTab(S)
+        made.push(tab.blockId)
+        assert.strictEqual(await probe(tab, 'aci2'), 'true', 'a terminal made with New Tab has it')
+        // "auto" sets it only where the Claude Code extension is installed, and this throwaway profile has no such extension.
+        await setSetting(S, 'claudeCode.autoConnect', 'auto')
+        assert.strictEqual(vscode.extensions.getExtension('anthropic.claude-code'), undefined, 'the Claude Code extension is not installed in the test profile')
+        const plain = await newTab(S)
+        made.push(plain.blockId)
+        assert.strictEqual(await probe(plain, 'aci3'), 'unset', 'with "auto" and no Claude Code extension, a new terminal does not have it')
+        await setSetting(S, 'claudeCode.autoConnect', 'off')
+        assert.deepStrictEqual(Object.keys(c.blockOptions()), ['cwd'], 'with "off" a new terminal is given its directory and nothing else')
+        say('Claude Code variable: set to true in the session\'s first terminal and in a new tab with the setting "on"; unset in a new tab with "auto", as the test profile has no Claude Code extension; not passed with "off"')
+      } finally {
+        await setSetting(S, 'claudeCode.autoConnect', 'on')
+        for (const id of made) await closeInRex(S, id)
+      }
+    })
+
+    await scenario(S, 'the window tells Rex which actions it offers, and Rex itself turns away every other', async () => {
+      await baseline(S)
+      const want = core.CLIENT_ACTIONS.map((a) => a.name)
+      const inspected = await waitFor('the list of actions to reach the server', 5000, async () => {
+        const res = await other.call('client.inspect', { client_id: c.link.clientId })
+        return (res.actions || []).length ? res : null
+      })
+      assert.deepStrictEqual(inspected.actions.map((a) => a.name), want, 'client.inspect lists exactly the actions in core.CLIENT_ACTIONS')
+      const info = inspected.client.info
+      assert.strictEqual(info.label, `vscode:rexlink-test-${TAG}host`, 'the window is called vscode:<folder>')
+      assert.strictEqual(info.label, c.clientLabel())
+      assert.ok(!/\s/.test(info.label), 'a name with no space: the rex CLI prints it unquoted in its hints')
+      assert.strictEqual(info.kind, 'other')
+      const unknown = await perform(S, 'made.up.action', {})
+      assert.ok(unknown.err, 'an action that was not declared is not performed')
+      assert.strictEqual(unknown.err.code, 'not_supported', `got ${unknown.err.code}: ${unknown.err.message}`)
+      assert.ok(/does not offer/.test(unknown.err.message), `the server's own words (${unknown.err.message})`)
+      const wrong = await perform(S, 'client.url.open', { url: 5 })
+      assert.ok(wrong.err, 'arguments of the wrong type are not performed')
+      assert.strictEqual(wrong.err.code, 'bad_request', `got ${wrong.err.code}: ${wrong.err.message}`)
+      say(`declared actions: ${want.join(', ')} as "${info.label}"; an undeclared name: ${unknown.err.code} after ${unknown.took} ms; a number for the url: ${wrong.err.code} after ${wrong.took} ms`)
     })
 
     await scenario(S, 'new tab, terminal profile, focusing an open terminal, tab closed in Rex', async () => {
@@ -503,20 +660,449 @@ async function phase1(S) {
       say(`typed in the tab: this window owns ${short(id)} again at ${size.columns}x${size.rows}; VS Code's emulator is ${dims(back)}`)
     })
 
-    await scenario(S, 'a request from another client to perform an action is answered at once, and declined', async () => {
+    await scenario(S, 'rex open: refused while Remote Control is off; with it on, links reach the opener and local files open in the editor', async () => {
       await baseline(S)
-      const started = Date.now()
-      let failure
-      try {
-        await other.call('client.perform', { client_id: c.link.clientId, action: 'client.url.open', args: { url: 'https://example.invalid/' } }, { timeoutMs: 8000 })
-      } catch (err) {
-        failure = err
+      const me = c.link.clientId
+      const folder = vscode.workspace.workspaceFolders[0].uri.fsPath
+      const file = path.join(folder, 'open me #1.txt')
+      const fileUrl = require('url').pathToFileURL(file).href
+      const web = 'https://example.invalid/cb?code=a%2Fb&state=x#f'
+      const offeredBefore = c.offeredRemoteControl
+      const recorders = []
+      const rec = (obj, key, answer) => {
+        const r = record(obj, key, answer)
+        recorders.push(r)
+        return r
       }
-      const took = Date.now() - started
-      assert.ok(failure, 'the action is not performed')
-      assert.strictEqual(failure.code, 'not_supported', `declined with a clear code (got ${failure.code}: ${failure.message})`)
-      assert.ok(took < 3000, `answered at once (${took} ms), not left to time out`)
-      say(`client.perform sent to this window: declined as ${failure.code} after ${took} ms`)
+      const isFile = (uri) => {
+        try {
+          return uri.scheme === 'file' && fs.realpathSync(uri.fsPath) === fs.realpathSync(file)
+        } catch (_) {
+          return false // some other document, or one that is not on disk
+        }
+      }
+      /** Is the test file the editor in front? */
+      const shown = () => !!vscode.window.activeTextEditor && isFile(vscode.window.activeTextEditor.document.uri)
+      /** The editor tabs that show the test file, closed again so that later scenarios find the terminals in front. */
+      const closeFile = async () => {
+        const tabs = vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter((t) => t.input instanceof vscode.TabInputText && isFile(t.input.uri))
+        if (tabs.length) await vscode.window.tabGroups.close(tabs)
+      }
+      const declined = (r, code, what) => {
+        assert.ok(r.err, `${what}: not performed`)
+        assert.strictEqual(r.err.code, code, `${what}: got ${r.err.code}: ${r.err.message}`)
+        assert.ok(r.took < 3000, `${what}: answered at once (${r.took} ms), not left to time out`)
+      }
+      fs.writeFileSync(file, 'opened by the host test\n')
+      try {
+        // 1. Off, which is the default: refused at once, and nothing is opened.
+        const external = rec(c.opener, 'external', true)
+        const files = rec(c.opener, 'file', undefined)
+        const offers = rec(c.ui, 'notify', undefined)
+        assert.strictEqual(c.cfg('remoteControl'), false, 'Remote Control is off unless the person turns it on')
+        for (const url of [web, fileUrl]) {
+          const r = await perform(S, 'client.url.open', { url })
+          declined(r, 'refused', `with Remote Control off, ${url.split(':')[0]}`)
+          assert.ok(r.err.message.includes(`${S.NS}.remoteControl`), `the refusal names the setting (${r.err.message})`)
+        }
+        await sleep(200)
+        assert.strictEqual(external.calls.length + files.calls.length, 0, 'nothing reached the opener')
+        const asked = offers.calls.filter((a) => a.includes('Turn On'))
+        assert.strictEqual(asked.length, offeredBefore ? 0 : 1, 'VS Code offers to turn the setting on once per window, however many requests are refused')
+        say(`Remote Control off: a web link and a file both refused, the refusal names ${S.NS}.remoteControl, nothing opened${asked.length ? `; offered once: "${asked[0][0]}" [${asked[0].slice(1).join(' | ')}]` : ''}`)
+
+        // 2. On.
+        await setSetting(S, 'remoteControl', true)
+        let r = await perform(S, 'client.url.open', { url: web })
+        assert.ok(r.res, `a web link is performed (${r.err ? `${r.err.code}: ${r.err.message}` : ''})`)
+        assert.strictEqual(r.res.performed_by, me, 'by this window')
+        await waitFor('the opener to be given the link', 3000, () => external.calls.length === 1)
+        assert.deepStrictEqual(external.calls, [[web]], 'the opener got the link once, as the very string that was sent')
+        external.restore()
+        // VS Code asks before it opens a domain it does not trust, and answers only when the person has: the request must not wait for that.
+        const hung = rec(c.opener, 'external', () => new Promise(() => {}))
+        r = await perform(S, 'client.url.open', { url: web })
+        assert.ok(r.res && r.took < 3000, `answered at once though the opener never settles (${r.took} ms${r.err ? `, ${r.err.code}` : ''})`)
+        assert.strictEqual(hung.calls.length, 1)
+        hung.restore()
+        c.linksWaiting.end() // that link never finishes: without this it would hold one of the three places for links VS Code is still busy with
+        say(`Remote Control on: the web link reached the opener unchanged; with an opener that never settles the request was still answered after ${r.took} ms`)
+
+        files.restore() // the real opener from here on: the file has to show in the editor
+        r = await perform(S, 'client.url.open', { url: fileUrl }, { session_id: S.sessionId, block_id: S.firstBlock })
+        assert.ok(r.res, `a local file is performed (${r.err ? `${r.err.code}: ${r.err.message}` : ''})`)
+        await waitFor('the file to be the active editor', 5000, shown)
+        say(`a file named "${path.basename(file)}", sent as ${fileUrl}: open in the editor after ${r.took} ms`)
+        await closeFile()
+
+        const quiet = [rec(c.opener, 'external', true), rec(c.opener, 'file', undefined)]
+        const cases = [
+          ['a file that does not exist', require('url').pathToFileURL(path.join(folder, 'no such file.txt')).href, 'internal'],
+          ['a folder', require('url').pathToFileURL(folder).href, 'internal'],
+          ['an ssh: link', 'ssh://host.example', 'refused'],
+          ['a file on another computer', 'file://otherhost/x', 'refused'],
+        ]
+        const told = []
+        for (const [what, url, code] of cases) {
+          r = await perform(S, 'client.url.open', { url })
+          declined(r, code, what)
+          told.push(`${what}: ${r.err.code}`)
+        }
+        r = await perform(S, 'pane.split', {})
+        declined(r, 'not_supported', 'an action this window does not offer')
+        told.push(`pane.split: ${r.err.code}`)
+        await sleep(200)
+        assert.strictEqual(quiet[0].calls.length + quiet[1].calls.length, 0, 'none of them reached the opener')
+        for (const q of quiet) q.restore()
+        say(`declined, each at once and with nothing opened: ${told.join('; ')}`)
+
+        // 3. The real CLI, typed in the terminal and aimed at this window with -C, so that it can reach no other client.
+        const first = S.first
+        const run = async (tag, command, want) => {
+          await sleep(500) // the shell is back at its prompt: a line typed while it is still drawing one can lose its Enter
+          first.terminal.sendText(`${command}; echo ${tag}-$?`)
+          const seen = await waitFor(`"${tag}-<exit status>" after typing: ${command}`, 20000, () => new RegExp(`${tag}-(\\d+)`).exec(first.recent))
+          assert.strictEqual(seen[1], String(want), `exit status of: ${command} (the terminal shows: ${JSON.stringify(first.recent.slice(-400))})`)
+        }
+        await run('rc-on', `rex --autostart=false -C ${me} -v open ./'open me #1.txt'`, 0)
+        await waitFor('the file to be the active editor again', 5000, shown)
+        await closeFile()
+        say('typed in the terminal: rex -C <this window> -v open ./\'open me #1.txt\' exited 0 and the file opened in the editor')
+
+        if (process.env.REX_TABS_TEST_OWNER_ROUTE === '1') {
+          // Without -C, Rex asks the terminal's owner. Opt-in: were the owner another client, such as the Rex app, the file would open there.
+          await roundTrip(first, 'own-for-open', 2, 3) // typing makes this window the owner
+          await waitFor('this window to own the first terminal', 8000, async () => (await other.blockCall(S.sessionId, S.firstBlock, 'size')).owner === me)
+          await run('rc-owner', "rex --autostart=false -v open ./'open me #1.txt'", 0)
+          assert.ok(/the owner of block/.test(first.recent), `rex says it asked the terminal's owner (the terminal shows: ${JSON.stringify(first.recent.slice(-400))})`)
+          await waitFor('the file to be the active editor', 5000, shown)
+          await closeFile()
+          say('opt-in: rex open without -C went to this window as the owner of the terminal')
+        }
+
+        await setSetting(S, 'remoteControl', false)
+        await run('rc-off', `rex --autostart=false -C ${me} -v open ./'open me #1.txt'`, 1)
+        assert.ok(first.recent.includes(`${S.NS}.remoteControl`), 'with the setting off, rex prints the refusal that names the setting')
+        await sleep(500)
+        assert.ok(!shown(), 'and the file is not opened')
+        say('with Remote Control off again the same command exited 1 and printed the refusal')
+      } finally {
+        for (const r of recorders.reverse()) r.restore()
+        await setSetting(S, 'remoteControl', undefined)
+        await closeFile().catch(() => {})
+        fs.rmSync(file, { force: true })
+      }
+    })
+
+    await scenario(S, 'terminal events: marks appear and clear, other clients\' clicks are ignored', async () => {
+      await baseline(S)
+      const second = await ensureSecond(S)
+      const id = second.blockId
+      await vscode.commands.executeCommand(`${S.NS}.openPane`, S.firstBlock) // the first terminal in front, the second behind it
+      await waitFor('the first terminal to be in front', 5000, () => c.activeBlock() === S.firstBlock)
+      const text = () => barEntry(c, id).text
+      assert.ok(!text().includes('$(bell)') && !text().includes('%'), `the entry starts without marks (${text()})`)
+
+      blockEvent(S, id, 'bell', {})
+      assert.ok(text().startsWith('$(bell)'), `a bell in a terminal that is not in front marks its entry (${text()})`)
+      assert.ok(/rang the bell/.test(barEntry(c, id).tooltip), 'and its tooltip says so')
+      const marked = text()
+      await vscode.commands.executeCommand(`${S.NS}.openPane`, id)
+      await waitFor('the mark to go once the terminal is in front', 5000, () => !text().includes('$(bell)'))
+      // The command clears the mark itself, at once. VS Code brings the tab forward a moment later, and only then is the terminal looked at.
+      await waitFor('the second terminal to be the active one, its tab in front', 5000, () => c.activeBlock() === id && c.inFront(second))
+      blockEvent(S, id, 'bell', {})
+      if (vscode.window.state.focused) assert.ok(!text().includes('$(bell)'), `a bell in the terminal the person is looking at marks nothing (${text()})`)
+      else say('  (the test window does not have the focus, so a bell in the terminal in front is marked: not checked)')
+      await vscode.commands.executeCommand(`${S.NS}.openPane`, id) // clears it, if the window was not focused
+      say(`bell: "${marked}" while the terminal was behind another, "${text()}" once it was opened`)
+
+      // A terminal another client owns is in use there. A mark it has goes when that client takes it, and its bell is not marked here.
+      await vscode.commands.executeCommand(`${S.NS}.openPane`, S.firstBlock)
+      await waitFor('the first terminal to be in front again', 5000, () => c.activeBlock() === S.firstBlock)
+      blockEvent(S, id, 'bell', {})
+      assert.ok(text().startsWith('$(bell)'), `marked again while it is behind another (${text()})`)
+      await other.call('session.own_block', { session_id: S.sessionId, block_ids: [id], mode: 'take' })
+      try {
+        await waitFor('the mark to go when another client takes the terminal', 5000, () => second.owned === false && !text().includes('$(bell)'))
+        blockEvent(S, id, 'bell', {})
+        assert.ok(!text().includes('$(bell)'), `a bell in a terminal another client owns marks nothing here (${text()})`)
+        say('bell: the mark went when another client took the terminal, and a bell while that client owned it marked nothing')
+      } finally {
+        await other.call('session.disown_block', { session_id: S.sessionId, block_ids: [id] })
+        await waitFor('the window to see that the other client let go', 5000, () => second.owned !== false || second.ownerId !== other.clientId)
+      }
+
+      blockEvent(S, id, 'progress_report', { state: 'set', progress: 42 })
+      assert.ok(text().includes('42%'), `a progress report shows as a percentage (${text()})`)
+      const at42 = text()
+      blockEvent(S, id, 'progress_report', { state: 'indeterminate' })
+      assert.ok(text().includes('$(loading~spin)') && !text().includes('42%'), `progress without a number shows as a spinner (${text()})`)
+      blockEvent(S, id, 'progress_report', { state: 'remove' })
+      assert.ok(!text().includes('%') && !text().includes('$(loading~spin)'), `"remove" clears it (${text()})`)
+      say(`progress: "${at42}", then "${text()}" after remove`)
+
+      // A click on a link, or a selection made with the mouse, in another Rex client: that client acts on it, this window must not.
+      const external = record(c.opener, 'external', true)
+      const clipboard = record(c.ui, 'clipboardWrite', undefined)
+      const notes = record(c.ui, 'notify', undefined)
+      try {
+        blockEvent(S, id, 'url_clicked', { url: 'https://example.invalid/' })
+        blockEvent(S, id, 'selection_copied', { text: 'x' })
+        blockEvent(S, S.firstBlock, 'url_clicked', { url: 'https://example.invalid/' })
+        blockEvent(S, S.firstBlock, 'selection_copied', { text: 'x' })
+        await sleep(300)
+        assert.strictEqual(external.calls.length, 0, 'a link clicked in another client is not opened here')
+        assert.strictEqual(clipboard.calls.length, 0, 'a selection made in another client is not copied here')
+        assert.strictEqual(notes.calls.length, 0, 'and nothing is shown')
+        say('url_clicked and selection_copied: nothing opened, copied or shown')
+      } finally {
+        external.restore()
+        clipboard.restore()
+        notes.restore()
+      }
+
+      if (process.env.REX_TABS_TEST_LIVE_EVENTS === '1') {
+        // The real thing, printed in the terminal. Opt-in: the Rex app is attached to this session too and may ring or show something.
+        await vscode.commands.executeCommand(`${S.NS}.openPane`, S.firstBlock)
+        await waitFor('the first terminal to be in front', 5000, () => c.activeBlock() === S.firstBlock)
+        second.terminal.sendText("printf '\\a'; printf '\\033]9;4;1;42\\007'")
+        await waitFor('a real bell and a real progress report to mark the entry', 8000, () => text().startsWith('$(bell)') && text().includes('42%'))
+        say(`opt-in, printed in the terminal: "${text()}"`)
+        second.terminal.sendText("printf '\\033]9;4;0\\007'")
+        await waitFor('the real "remove" to clear the progress', 8000, () => !text().includes('%'))
+        await vscode.commands.executeCommand(`${S.NS}.openPane`, id)
+        await waitFor('the mark to go once the terminal is in front', 5000, () => !text().includes('$(bell)'))
+      }
+    })
+
+    await scenario(S, 'a notification a program asks for is shown once, by the window that owns its terminal', async () => {
+      await baseline(S)
+      const second = await ensureSecond(S)
+      const first = S.first
+      const id = S.firstBlock
+      const owned = () => waitFor('this window to own the first terminal', 8000, async () => first.owned === true && (await other.blockCall(S.sessionId, id, 'size')).owner === c.link.clientId)
+      await roundTrip(first, 'notify', 3, 3) // typing in it makes it this window's
+      await owned()
+      await vscode.commands.executeCommand(`${S.NS}.openPane`, second.blockId) // the first terminal is not the one being looked at
+      await waitFor('the second terminal to be in front', 5000, () => c.activeBlock() === second.blockId)
+      const notes = record(c.ui, 'notify', undefined)
+      const notify = (data) => blockEvent(S, id, 'desktop_notification', data)
+      try {
+        const body = 'build finished\n[x](command:workbench.action.terminal.kill)'
+        notify({ title: '', body })
+        await sleep(300)
+        assert.strictEqual(notes.calls.length, 1, 'one notification for one request')
+        assert.deepStrictEqual(notes.calls[0], [core.notificationText(c.nameOf(id), '', body), 'Show Terminal'], 'with the cleaned text and a button')
+        assert.ok(!notes.calls[0][0].includes(']('), 'nothing in it can be read as a link')
+        say(`notification shown: ${JSON.stringify(notes.calls[0][0])} [${notes.calls[0].slice(1).join(' | ')}]`)
+
+        await sleep(2100) // past the pause after the one just shown
+        for (let i = 0; i < 20; i++) notify({ title: 'burst', body: `message ${i}` })
+        await sleep(300)
+        assert.strictEqual(notes.calls.length, 2, 'twenty in a burst show one')
+
+        await other.call('session.own_block', { session_id: S.sessionId, block_ids: [id], mode: 'take' })
+        await waitFor('the window to see that another client owns the terminal', 5000, () => first.owned === false)
+        await sleep(2100)
+        notify({ title: '', body: 'while another client owns the terminal' })
+        await sleep(300)
+        assert.strictEqual(notes.calls.length, 2, 'none for a terminal another client owns: that client shows it')
+        await other.call('session.disown_block', { session_id: S.sessionId, block_ids: [id] })
+        await roundTrip(first, 'notify-back', 4, 4)
+        await owned()
+
+        await setSetting(S, 'notifications', false)
+        notify({ title: '', body: 'with the setting off' })
+        await sleep(300)
+        assert.strictEqual(notes.calls.length, 2, 'none with the setting off')
+        await setSetting(S, 'notifications', undefined)
+        say('notifications: one for one request, one for a burst of twenty, none while another client owned the terminal, none with the setting off')
+
+        if (process.env.REX_TABS_TEST_LIVE_EVENTS === '1') {
+          // The real thing. Opt-in: the Rex app is attached to this session too and may show a notification of its own.
+          await sleep(2100)
+          first.terminal.sendText("printf '\\033]9;rexlink-test\\007'")
+          await waitFor('a real OSC 9 notification to be shown once', 8000, () => notes.calls.length === 3)
+          await sleep(500)
+          assert.strictEqual(notes.calls.length, 3, 'once')
+          assert.ok(/rexlink-test$/.test(notes.calls[2][0]), notes.calls[2][0])
+          say(`opt-in, printed in the terminal: ${JSON.stringify(notes.calls[2][0])}`)
+        }
+      } finally {
+        notes.restore()
+        await setSetting(S, 'notifications', undefined)
+        await other.call('session.disown_block', { session_id: S.sessionId, block_ids: [id] }).catch(() => {})
+      }
+    })
+
+    await scenario(S, 'the active terminal behind a file\'s tab is not being looked at: its bell is marked and its notification shown', async () => {
+      await baseline(S)
+      const first = S.first
+      const id = S.firstBlock
+      const file = path.join(vscode.workspace.workspaceFolders[0].uri.fsPath, 'in front of the terminal.txt')
+      const text = () => barEntry(c, id).text
+      const isFile = (uri) => uri.scheme === 'file' && path.basename(uri.fsPath) === path.basename(file)
+      const closeFile = async () => {
+        const tabs = vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter((t) => t.input instanceof vscode.TabInputText && isFile(t.input.uri))
+        if (tabs.length) await vscode.window.tabGroups.close(tabs)
+      }
+      const focused = () => vscode.window.state.focused === true
+      const notes = record(c.ui, 'notify', undefined)
+      fs.writeFileSync(file, 'a file the person turns to while a program works in the terminal\n')
+      try {
+        // The person works in the terminal: it is this window's own, its tab in front, and it is VS Code's active terminal.
+        await vscode.commands.executeCommand(`${S.NS}.openPane`, id)
+        await roundTrip(first, 'hidden', 5, 7)
+        await waitFor('this window to own the first terminal', 8000, async () => first.owned === true && (await other.blockCall(S.sessionId, id, 'size')).owner === c.link.clientId)
+        await waitFor('the first terminal to be the active one, its tab in front', 5000, () => c.activeBlock() === id && c.inFront(first))
+        assert.ok(!text().includes('$(bell)'), `no mark to begin with (${text()})`)
+        await sleep(2100) // past the pause after any notification an earlier scenario showed for this terminal
+
+        // Then turns to a file in the same editor group. VS Code's active terminal is the one that had the focus last: still this one.
+        await vscode.window.showTextDocument(vscode.Uri.file(file), { preview: false })
+        await waitFor('the file\'s tab to be in front of the terminal\'s', 5000, () => !c.inFront(first) && !!vscode.window.activeTextEditor && isFile(vscode.window.activeTextEditor.document.uri))
+        const active = c.activeBlock()
+        say(`a file is in front of the terminal; VS Code's active terminal is ${active === id ? 'still that terminal' : active ? `another one (${short(active)})` : 'none'}; the window ${focused() ? 'has' : 'does not have'} the focus`)
+        assert.strictEqual(c.lookedAt(id), false, 'a terminal behind a file\'s tab is not being looked at')
+        blockEvent(S, id, 'bell', {})
+        assert.ok(text().startsWith('$(bell)'), `its bell marks its entry (${text()})`)
+        const body = 'finished while a file was in front'
+        blockEvent(S, id, 'desktop_notification', { title: '', body })
+        await sleep(300)
+        assert.deepStrictEqual(notes.calls, [[core.notificationText(c.nameOf(id), '', body), 'Show Terminal']], 'and its notification is shown, once')
+        // The window getting the focus (again) says nothing about a terminal that is still hidden.
+        c.onWindowState({ focused: true })
+        assert.ok(text().startsWith('$(bell)'), `the mark stays while the file is in front (${text()})`)
+        const hidden = text()
+
+        // Back to the terminal: its tab is in front again, without the active terminal having changed.
+        await closeFile()
+        await waitFor('the terminal\'s tab to be in front again', 5000, () => c.inFront(first))
+        if (focused()) {
+          await waitFor('the mark to go now that the terminal is looked at', 5000, () => !text().includes('$(bell)'))
+          await sleep(2100) // past the pause after the notification just shown
+          blockEvent(S, id, 'desktop_notification', { title: '', body: 'while the terminal is looked at' })
+          await sleep(300)
+          assert.strictEqual(notes.calls.length, 1, 'no notification while the person is looking at the terminal')
+          say(`behind a file's tab: "${hidden}" and one notification; in front again: "${text()}" and none`)
+        } else {
+          say(`behind a file's tab: "${hidden}" and one notification (the test window does not have the focus, so what happens once the terminal is looked at again is not checked)`)
+        }
+      } finally {
+        notes.restore()
+        await closeFile().catch(() => {})
+        fs.rmSync(file, { force: true })
+        c.seen(id)
+      }
+    })
+
+    await scenario(S, 'a program\'s status report shows as the tab\'s icon', async () => {
+      await baseline(S)
+      const first = S.first
+      const id = S.firstBlock
+      const text = () => barEntry(c, id).text
+      const working = () => text().includes('$(sync~spin)')
+      await waitFor(`the entry to show no "working" icon to begin with (${text()})`, 8000, () => !working())
+      const before = text()
+      // What Codex prints to tell the terminal it is working (OSC 7501), printed by a program of its own as Codex is one.
+      // It changes a status record of this terminal and nothing else.
+      first.terminal.sendText("sh -c 'printf \"\\033]7501;state=working:app=codex\\033\\134\"; sleep 3'")
+      await waitFor('the entry to show the "working" icon', 8000, working)
+      const during = text()
+      assert.ok(/working/.test(barEntry(c, id).tooltip), 'and its tooltip says so')
+      // Rex drops the record when the program that reported it has ended. Should it not, the program's own "done" report changes the icon.
+      const dropped = await waitFor('the icon to go when the program has ended', 10000, () => !working()).then(
+        () => true,
+        () => false,
+      )
+      if (!dropped) {
+        first.terminal.sendText("sh -c 'printf \"\\033]7501;state=done:app=codex\\033\\134\"'")
+        await waitFor('the icon to change after a "done" report', 8000, () => !working())
+      }
+      say(`status report: "${before}", then "${during}" while the program said it was working, then "${text()}" ${dropped ? 'once the program had ended' : 'after a "done" report (Rex kept the record when the program ended)'}`)
+    })
+
+    await scenario(S, 'flow control: the emulator acknowledges what it is given, a flood stays bounded, and reopening the pane paints only the history VS Code keeps', async () => {
+      await baseline(S)
+      const tab = await newTab(S)
+      const id = tab.blockId
+      const mib = (n) => (n / 1048576).toFixed(2)
+      await roundTrip(tab, 'flow-before', 3, 7)
+      // 1. The paint is followed by a query to VS Code's emulator. Its answer comes back through handleInput and is taken out there.
+      const first = await waitFor('VS Code\'s emulator to answer the query that follows the paint', 10000, () => (tab.term.flow && tab.term.flow.proven ? tab.term.flow : null))
+      assert.ok(first.marks >= 1 && first.acks >= 1 && first.unacked < first.every + 65536, JSON.stringify(first))
+      say(`acknowledgement: ${first.marks} query(ies) written to VS Code's emulator, ${first.acks} answered; ${first.unacked} bytes not yet acknowledged`)
+      // 2. A small flood: 150,000 lines, about 12 MiB. The limits are lowered to what the emulator is behind by
+      // whenever output comes faster than about 40 MiB/s (it answers 6-7 ms after a write at the earliest), so
+      // that the flood passes them on any machine that prints that fast.
+      const flow = tab.term._flow
+      flow.high = 262144
+      flow.low = 65536
+      flow.every = 32768
+      const lines = 150000
+      const t0 = Date.now()
+      tab.terminal.sendText(` yes ${'x'.repeat(78)} | head -n ${lines}; echo flow-end-$((6*7))`)
+      await waitFor('the end of the flood to show in the terminal', 60000, () => tab.recent.includes('flow-end-42'))
+      const took = Date.now() - t0
+      const f = await waitFor('the emulator to have acknowledged the flood', 30000, () => {
+        const now = tab.term.flow
+        return now.state === 'flowing' && now.unacked < now.every + 65536 ? now : null
+      })
+      assert.ok(f.written > 4 * 1048576 || f.droppedBytes > 0, `the flood went through this terminal (${JSON.stringify(f)})`)
+      assert.ok(f.holds + f.drops >= 1, `the limit was reached at least once (${JSON.stringify(f)})`)
+      assert.ok(f.peak <= flow.high + 1048576 + 65536, `never more than the limit and what one paint may add waited in VS Code: at most ${mib(f.peak)} MiB`)
+      assert.ok(f.acks >= 5, 'acknowledgements kept coming')
+      say(`flood of ${lines} lines in ${took} ms: at most ${mib(f.peak)} MiB unacknowledged (limit ${mib(flow.high)} MiB), ${f.marks} queries, ${f.acks} answers, held ${f.holds} time(s), given up holding ${f.stalls} time(s), skipped ${mib(f.droppedBytes)} MiB in ${f.drops} stretch(es), repainted ${f.repaints} time(s)`)
+      // No answer of the emulator was typed into the shell, and the view ends where Rex's own copy does.
+      const text = await formatEnd(other, S.sessionId, id, { format: 'text', trim: true })
+      assert.ok(/flow-end-42/.test(text), 'Rex shows the end of the flood')
+      assert.ok(!/\$y|\[\?2\d{6}/.test(text.split('flow-end-42').pop()), `nothing of an acknowledgement reached the shell: ${JSON.stringify(text.slice(-200))}`)
+      const vt = await formatEnd(other, S.sessionId, id, { format: 'vt', extra_cursor: true })
+      const at = [...vt.slice(-400).matchAll(/\x1b\[(\d+);(\d+)H/g)].pop()
+      const drawn = await emulatorCursor(tab)
+      assert.ok(at && drawn, 'both cursors are known')
+      assert.deepStrictEqual(drawn, [Number(at[1]), Number(at[2])], 'VS Code\'s emulator has its cursor where Rex has it')
+      say(`after the flood: cursor at row ${drawn[0]}, column ${drawn[1]} in VS Code's emulator and in Rex; the shell got no stray input`)
+      // 3. Close the tab and open the pane again: it now has far more history than VS Code keeps.
+      const keeps = vscode.workspace.getConfiguration('terminal.integrated').get('scrollback')
+      const whole = (await other.blockCall(S.sessionId, id, 'format', { format: 'vt', max_bytes: 4096 })).total
+      tab.terminal.dispose()
+      await waitFor('the tab to close', 10000, () => !c.ptys.has(id))
+      await vscode.commands.executeCommand(`${S.NS}.openPane`, id)
+      const again = await waitFor('the pane to be open again and painted', 15000, () => {
+        const p = attachedPty(c, id)
+        return p && p.term.lastPaint && p.recent.includes('flow-end-42') ? p : null
+      })
+      const paint = again.term.lastPaint
+      assert.strictEqual(again.term.historyLines, keeps, 'the stream is told how much history VS Code keeps')
+      assert.ok(whole > 4 * 1048576, `Rex holds much more than that (${mib(whole)} MiB as escape sequences)`)
+      assert.ok(paint.bytes < 600000 && paint.bytes < whole / 8, `the paint is ${paint.bytes} bytes`)
+      await waitFor('the emulator to have drawn the paint', 10000, () => again.term.flow.proven)
+      const vtNow = await formatEnd(other, S.sessionId, id, { format: 'vt', extra_cursor: true })
+      const atNow = [...vtNow.slice(-400).matchAll(/\x1b\[(\d+);(\d+)H/g)].pop()
+      const drawnNow = await emulatorCursor(again)
+      assert.deepStrictEqual(drawnNow, [Number(atNow[1]), Number(atNow[2])], 'the cursor is where Rex has it')
+      await roundTrip(again, 'flow-after', 5, 9) // it still takes input
+      say(`reopened: Rex has ${mib(whole)} MiB of screen and history for it, VS Code keeps ${keeps} lines, the paint was ${paint.bytes} bytes; cursor at row ${drawnNow[0]}, column ${drawnNow[1]} as in Rex, typing works`)
+      // 4. The stream ends and the tab opens another, as after a dropped connection. The emulator is the same one,
+      // so the new stream is told from the start that it answers, and need not wait to see it.
+      const ended = again.term
+      const pace = again.pace
+      let knownFromTheStart = null
+      again.pace = function (term) {
+        pace.call(this, term)
+        knownFromTheStart = term.flow.proven
+      }
+      ended._ws.close(1000, 'host test')
+      await waitFor('the tab to open a new stream', 15000, () => again.term && again.term !== ended && knownFromTheStart !== null)
+      delete again.pace
+      assert.strictEqual(knownFromTheStart, true, 'the new stream starts as one whose emulator is known to answer')
+      await waitFor('the new stream to be painted and acknowledged', 10000, () => again.term.lastPaint && again.term.flow.acks >= 1)
+      await roundTrip(again, 'flow-again', 4, 11)
+      say(`stream ended and reopened in the same tab: flow control was on from its first byte (${again.term.flow.acks} answer(s) since), typing works`)
+      await other.call('block.close', { session_id: S.sessionId, block_id: id })
+      await waitFor('the tab to close again', 10000, () => !c.ptys.has(id) && !c.pane(id))
     })
 
     await scenario(S, 'split tab: panes are numbered N.1 and N.2 and each opens as its own terminal', async () => {
@@ -609,12 +1195,12 @@ async function phase1(S) {
     })
 
     if (S.restored) {
-      await scenario(S, 'viewer sizing of terminals restored into one editor group (observed, not asserted)', () =>
-        observeViewerSizing(S, 'switched on again', S.restored, PRESET, { behind: 'in a background tab since the next terminal was restored over it' }),
+      await scenario(S, 'sizing and ownership of terminals restored into one editor group (observed, not asserted)', () =>
+        observeRestoredSizing(S, 'switched on again', S.restored, PRESET, { behind: 'in a background tab since the next terminal was restored over it' }),
       )
     }
 
-    await scenario(S, 'viewer sizing of terminals restored into a closed panel (observed, not asserted)', async () => {
+    await scenario(S, 'sizing and ownership of terminals restored into a closed panel (observed, not asserted)', async () => {
       await baseline(S)
       await ensureSecond(S)
       const ids = ptyList(c)
@@ -644,7 +1230,7 @@ async function phase1(S) {
           await waitFor('the third terminal to be gone in Rex', 5000, async () => !core.panes(await other.call('session.view', { session_id: S.sessionId })).some((p) => p.blockId === inFront))
           for (const id of ids) await other.blockCall(S.sessionId, id, 'resize', PRESET)
         })
-        await observeViewerSizing(S, 'restored into the panel, which was closed', ids, PRESET, { behind: 'in the panel, which was closed when it was restored and has not been opened since', noneInFront: true })
+        await observeRestoredSizing(S, 'restored into the panel, which was closed', ids, PRESET, { behind: 'in the panel, which was closed when it was restored and has not been opened since', noneInFront: true })
       } finally {
         // Back to terminals in the editor area, for the scenarios that follow.
         await setLocation(undefined)
@@ -653,19 +1239,152 @@ async function phase1(S) {
       }
     })
 
-    await scenario(S, 'connection drop: warning in the status bar, reconnects by itself, terminals reattach, none is duplicated', async () => {
+    await scenario(S, 'a free terminal that comes to the front becomes this window\'s', async () => {
+      await baseline(S)
+      const me = c.link.clientId
+      const who = (owner) => (owner == null ? 'nobody' : owner === me ? 'this window' : `another client (${short(owner)})`)
+      // A terminal this window never had: the other client makes it, then lets go of it. (One this window had owned
+      // before would not do: Rex hands a terminal that is given up to the client that claimed it before.)
+      const block = { flavor: core.SHELL_FLAVOR, options: { cwd: vscode.workspace.workspaceFolders[0].uri.fsPath } }
+      const res = await other.call('session.new_window', { session_id: S.sessionId, focus: false, layout: { block } })
+      const id = res.block_ids && res.block_ids[0]
+      assert.ok(id, 'Rex made the tab')
+      try {
+        await other.blockCall(S.sessionId, id, 'resize', PRESET)
+        await other.call('session.disown_block', { session_id: S.sessionId, block_ids: [id] })
+        const size = () => other.blockCall(S.sessionId, id, 'size')
+        await waitFor('nobody to own the new terminal', 5000, async () => (await size()).owner == null)
+        await waitFor('the window to list it', 8000, () => c.pane(id) && barEntry(c, id))
+        c.openPane(id, { background: true }) // as a restore opens a tab: without the focus, and without taking the terminal
+        const pty = await waitFor('its tab to open and attach', 15000, () => attachedPty(c, id))
+        await sleep(1500) // long enough for VS Code to lay the tab out and for anything that would take the terminal to have done so
+        let now = await size()
+        say(`a tab opened without the focus on a terminal nobody owns: ${now.columns}x${now.rows} owned by ${who(now.owner)}; VS Code ${c.activeBlock() === id ? 'made it the active terminal' : 'left another terminal active'}`)
+        if (now.owner !== me) {
+          assert.strictEqual(now.owner == null, true, `no third client has it (${who(now.owner)})`)
+          // Another terminal in front first, so that this one can come to the front.
+          await vscode.commands.executeCommand(`${S.NS}.openPane`, S.firstBlock)
+          await waitFor('the first terminal to be in front', 5000, () => c.activeBlock() === S.firstBlock)
+          await sleep(500)
+          now = await size()
+          assert.strictEqual(now.owner == null, true, `behind another tab it is still nobody's (${who(now.owner)})`)
+          // To the front by VS Code's own doing, as a click on its tab is: not through the extension's command, which
+          // takes a terminal whoever owns it. Terminal.show names the terminal to bring forward; a command such as
+          // "Focus Next Terminal" would leave it to VS Code which terminal is next.
+          pty.terminal.show(false)
+          await waitFor('the terminal to be the active one', 5000, () => c.activeBlock() === id)
+        }
+        now = await waitFor('this window to own the terminal now that its tab is in front', 8000, async () => {
+          const s2 = await size()
+          return s2.owner === me ? s2 : null
+        })
+        await waitFor('the tab to know it', 3000, () => pty.owned === true)
+        say(`in front: ${short(id)} is ${now.columns}x${now.rows}, owned by ${who(now.owner)}, with nothing typed and no status bar entry clicked`)
+      } finally {
+        await closeInRex(S, id)
+      }
+    })
+
+    await scenario(S, 'a terminal another client took stays with it when its tab is laid out for the first time', async () => {
+      await baseline(S)
+      const me = c.link.clientId
+      const who = (owner) => (owner == null ? 'nobody' : owner === me ? 'this window' : owner === other.clientId ? 'the other client' : `a third client (${short(owner)})`)
+      const block = { flavor: core.SHELL_FLAVOR, options: { cwd: vscode.workspace.workspaceFolders[0].uri.fsPath } }
+      const res = await other.call('session.new_window', { session_id: S.sessionId, focus: false, layout: { block } })
+      const id = res.block_ids && res.block_ids[0]
+      assert.ok(id, 'Rex made the tab')
+      try {
+        const size = () => other.blockCall(S.sessionId, id, 'size')
+        await other.blockCall(S.sessionId, id, 'resize', PRESET)
+        await other.call('session.disown_block', { session_id: S.sessionId, block_ids: [id] })
+        await waitFor('nobody to own the new terminal', 5000, async () => (await size()).owner == null)
+        await waitFor('the window to list it', 8000, () => c.pane(id) && barEntry(c, id))
+        // Its tab goes into the panel while the panel is closed, as a restore does it: VS Code does not lay such a tab out.
+        await vscode.commands.executeCommand('workbench.action.closePanel')
+        c.openPane(id, { background: true, panel: true })
+        const pty = await waitFor('its tab to open and attach', 15000, () => attachedPty(c, id))
+        await sleep(1500) // VS Code may make the new terminal its active one. If it does, the window takes the terminal, which nobody owns: at once, and without a size.
+        let now = await size()
+        say(`a tab opened in the closed panel on a terminal nobody owned: ${now.columns}x${now.rows} owned by ${who(now.owner)}; VS Code ${c.activeBlock() === id ? 'made it the active terminal' : 'left another terminal active'}; the tab ${pty.sized() ? 'has a size' : 'has not been laid out'}`)
+        assert.ok(now.owner == null || now.owner === me, `it is nobody's still, or this window's (${who(now.owner)})`)
+        if (!pty.sized()) assert.strictEqual(`${now.columns}x${now.rows}`, dims(PRESET), 'and a tab that has no size changed none, whether or not the window took the terminal')
+        // Now another client takes it. Whatever this window meant to do with it before is void.
+        await other.call('session.own_block', { session_id: S.sessionId, block_ids: [id], mode: 'take' })
+        await waitFor('the window to see that another client owns it', 5000, () => pty.owned === false)
+        // The person opens the panel to look at it: VS Code lays the tab out for the first time. Nothing is typed or clicked in the status bar.
+        pty.terminal.show(true)
+        await waitFor('VS Code to lay the tab out', 8000, () => pty.sized())
+        await sleep(1500) // anything that would take the terminal has done so by now
+        now = await size()
+        assert.strictEqual(now.owner, other.clientId, `looking at the tab does not take the terminal from the other client (${who(now.owner)})`)
+        assert.strictEqual(`${now.columns}x${now.rows}`, dims(PRESET), 'nor resize it')
+        say(`laid out for the first time while another client owned it: ${short(id)} is still ${now.columns}x${now.rows} and ${who(now.owner)}'s`)
+      } finally {
+        await closeInRex(S, id)
+        await vscode.commands.executeCommand('workbench.action.closePanel')
+      }
+    })
+
+    await scenario(S, 'connection drop: a terminal another client takes while the window is away stays with it', async () => {
+      await baseline(S)
+      const second = await ensureSecond(S)
+      const id = second.blockId
+      const size = () => other.blockCall(S.sessionId, id, 'size')
+      await vscode.commands.executeCommand(`${S.NS}.openPane`, id) // asked for by hand: it is this window's own, and its tab is laid out
+      await waitFor('this window to own the second terminal, at its tab\'s size', 8000, async () => {
+        const now = await size()
+        return second.sized() && second.owned === true && now.owner === c.link.clientId && now.columns === second.dims.columns && now.rows === second.dims.rows
+      })
+      const old = c.link
+      try {
+        old._ws._socket.destroy() // cut, with no close frame
+        await waitFor('the window to notice', 3000, () => c.status === 'unreachable')
+        // While the window is away the person carries on in that terminal from another client.
+        await other.call('session.own_block', { session_id: S.sessionId, block_ids: [id], mode: 'take' })
+        await other.blockCall(S.sessionId, id, 'resize', PRESET)
+        await waitFor('the extension to reconnect by itself', 20000, () => c.status === 'ready' && c.link && c.link !== old && !c.link.closed && c.sessionId === S.sessionId)
+        await waitFor('the second terminal to reattach and hear who owns it', 15000, () => attachedPty(c, id) && second.owned !== undefined)
+        await sleep(1500) // anything that would take the terminal back has done so by now
+        let now = await size()
+        assert.strictEqual(now.owner, other.clientId, 'the reconnected window leaves the terminal with the client that took it meanwhile')
+        assert.strictEqual(`${now.columns}x${now.rows}`, dims(PRESET), 'at that client\'s size')
+        assert.strictEqual(second.owned, false)
+        // Bringing its tab to the front is not typing in it.
+        await vscode.commands.executeCommand(`${S.NS}.openPane`, S.firstBlock)
+        await waitFor('the first terminal to be in front', 5000, () => c.activeBlock() === S.firstBlock)
+        second.terminal.show(false)
+        await waitFor('the second terminal to be the active one', 5000, () => c.activeBlock() === id)
+        await sleep(1500)
+        now = await size()
+        assert.strictEqual(now.owner, other.clientId, 'and bringing its tab to the front does not take it either')
+        assert.strictEqual(`${now.columns}x${now.rows}`, dims(PRESET))
+        say(`taken by another client while the window was reconnecting: ${short(id)} stayed ${now.columns}x${now.rows} and that client's, after the reconnect and after its tab came to the front`)
+        // Typing does.
+        await roundTrip(second, 'mine-again', 4, 7)
+        await waitFor('typing to make it this window\'s again', 8000, async () => second.owned === true && (await size()).owner === c.link.clientId)
+      } finally {
+        await other.call('session.disown_block', { session_id: S.sessionId, block_ids: [id] }).catch(() => {}) // the other client leaves the line for it
+      }
+    })
+
+    await scenario(S, 'connection drop: warning in the status bar, reconnects by itself, terminals reattach as this window\'s own, none is duplicated', async () => {
       await baseline(S)
       await ensureSecond(S)
       const ids = ptyList(c)
         .filter((p) => p.terminal && !p.closed)
         .map((p) => p.blockId)
       await waitFor('every open terminal to be attached', 10000, () => ids.every((id) => attachedPty(c, id)))
+      await roundTrip(S.first, 'before-drop', 2, 2) // typing makes the first terminal this window's, if it was not
+      await waitFor('this window to own the first terminal', 8000, async () => S.first.owned === true && (await other.blockCall(S.sessionId, S.firstBlock, 'size')).owner === c.link.clientId)
       const drops = [
         ['closed with a close frame (1001)', (link) => link._ws.close(1001, 'host test')],
         ['socket cut without a close frame', (link) => link._ws._socket.destroy()],
       ]
       for (const [n, [how, drop]] of drops.entries()) {
         const old = c.link
+        const oldId = old.clientId
+        const mine = ids.filter((id) => c.ptys.get(id).owned === true) // the terminals this window owns before the drop
+        assert.ok(mine.includes(S.firstBlock), 'the first terminal is this window\'s before the drop')
         const streams = new Map(ids.map((id) => [id, c.ptys.get(id).term]))
         const ptys = new Map(ids.map((id) => [id, c.ptys.get(id)]))
         const count = vscode.window.terminals.length
@@ -683,13 +1402,26 @@ async function phase1(S) {
         await waitFor('every terminal to reattach', 15000, () => ids.every((id) => attachedPty(c, id) && c.ptys.get(id).term !== streams.get(id)))
         await waitFor('the tabs to be back in the status bar', 5000, () => c.specs().length >= 3 && !!barEntry(c, S.firstBlock))
         assert.ok(ids.every((id) => c.ptys.get(id) === ptys.get(id)), 'the same VS Code terminals carry on')
+        // The new connection is a new client to Rex, which owns nothing. The window takes back what was its own, before anything is typed.
+        assert.notStrictEqual(c.link.clientId, oldId, 'the new connection has a new client ID')
+        for (const id of mine) {
+          await waitFor(`${short(id)} to be this window's again under its new client ID, with nothing typed`, 8000, async () => (await other.blockCall(S.sessionId, id, 'size')).owner === c.link.clientId)
+        }
+        // And it tells Rex again which actions it offers.
+        const actions = await waitFor('the new connection to list its actions', 5000, async () => {
+          const list = (await other.call('client.inspect', { client_id: c.link.clientId })).actions || []
+          return list.length ? list.map((a) => a.name) : null
+        })
+        assert.deepStrictEqual(actions, core.CLIENT_ACTIONS.map((a) => a.name), 'the reconnected window lists its actions again')
         await roundTrip(S.first, `drop${n + 1}`, 7, 7 + n) // typing works again
         await sleep(1500) // a duplicate would have appeared by now
         assert.strictEqual(vscode.window.terminals.length, count, 'no second VS Code terminal appears')
         assert.strictEqual(c.ptys.size, ids.length, 'and the extension tracks no extra one')
         const size = await other.blockCall(S.sessionId, S.firstBlock, 'size')
-        say(`connection ${how}: warning after ${warned} ms ("${tooltip}"), reconnected after ${reconnected} ms as a new client, ${ids.length} terminals reattached, typing works, still ${count} VS Code terminals; first terminal ${size.columns}x${size.rows} owned by ${size.owner === c.link.clientId ? 'this window' : size.owner == null ? 'nobody' : `another client (${short(size.owner)})`}`)
+        say(`connection ${how}: warning after ${warned} ms ("${tooltip}"), reconnected after ${reconnected} ms as a new client, ${ids.length} terminals reattached, ${mine.length} of them this window's again before anything was typed, its actions listed again, typing works, still ${count} VS Code terminals; first terminal ${size.columns}x${size.rows} owned by ${size.owner === c.link.clientId ? 'this window' : size.owner == null ? 'nobody' : `another client (${short(size.owner)})`}`)
       }
+      // The reply to the declaration holds warnings about the person's own key bindings ("unknown action"). None of it may show up.
+      assert.ok(!/unknown action/i.test(fs.readFileSync(EXT_LOG, 'utf8')), 'the extension logged nothing from the reply to its declaration')
     })
 
     await scenario(S, 'unlink: terminals close, status bar empties, the session keeps running; then link again by ID', async () => {
@@ -721,7 +1453,7 @@ async function phase1(S) {
       await sleep(1500)
       assert.strictEqual(c.sessionId, null, 'stays unlinked')
       assert.strictEqual(c.linkedId(), null, 'stays unlinked')
-      assert.strictEqual(((await other.call('session.list')).sessions || []).filter((s) => /^rexlink-test-host/.test(s.label)).length, 1, 'and no session was made in its place')
+      assert.strictEqual(((await other.call('session.list')).sessions || []).filter((s) => s.label.startsWith(`rexlink-test-${TAG}host`)).length, 1, 'and no session was made in its place')
       say('from outside: session and terminals still running (same shell process, runs a typed command), this window is no longer a client, nothing was created')
 
       await c.linkTo({ id: sid })
@@ -784,7 +1516,7 @@ async function phase2(S) {
   const other = (S.other = await outsider())
   try {
     await other.watchSession(before.sessionId)
-    if (back.length < before.blocks.length) say('note: what restored terminals do to the size of their Rex terminals cannot be seen here, as nothing is restored from a saved list; see the two "viewer sizing" scenarios of phase 1')
+    if (back.length < before.blocks.length) say('note: what restored terminals do to the size of their Rex terminals cannot be seen here, as nothing is restored from a saved list; see the two "sizing and ownership of terminals restored" scenarios of phase 1')
 
     await scenario(S, 'session destroyed in Rex: terminals close, link forgotten', async () => {
       await other.call('session.destroy', { session_id: before.sessionId })
@@ -825,7 +1557,7 @@ async function phase3(S) {
       const sessions = (await other.call('session.list')).sessions || []
       const fresh = sessions.filter((s) => !made.sessions.includes(s.session_id))
       // A new session with a scratch label can only be the extension's. Others may be somebody else using Rex meanwhile: counted, not judged.
-      assert.deepStrictEqual(fresh.filter((s) => /rexlink-test-same/.test(s.label)).map((s) => s.label), [], 'no session was created')
+      assert.deepStrictEqual(fresh.filter((s) => s.label.includes(`rexlink-test-${TAG}same`)).map((s) => s.label), [], 'no session was created')
       assert.strictEqual(core.sessionsLabeled(sessions, made.label).length, 1, 'still exactly one session with that name')
       await other.watchSession(made.sessionId)
       const view = await other.call('session.view', { session_id: made.sessionId })

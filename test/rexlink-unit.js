@@ -12,9 +12,17 @@ const fs = require('fs')
 const net = require('net')
 const os = require('os')
 const path = require('path')
-const { connect, WebSocketClient, RexApcParser, SnapshotScanner, VtTracker, replyLength, snapshotEnd, isUserInput } = require('../rexlink')
+const { connect, WebSocketClient, RexApcParser, SnapshotScanner, VtTracker, replyLength, snapshotEnd, isUserInput, paintHeadEnd, lastLinesStart, openLinkAt, limitPaint } = require('../rexlink')
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+/** Resolves once `cond()` holds; rejects if it does not within two seconds. */
+async function waitFor(cond) {
+  const until = Date.now() + 2000
+  while (!cond()) {
+    if (Date.now() > until) throw new Error(`timed out waiting for: ${cond}`)
+    await sleep(5)
+  }
+}
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
 /** A server-side frame: unmasked, with the smallest length form unless `form` forces 16 or 64 bits. */
@@ -42,7 +50,7 @@ function frame(opcode, payload, { fin = true, form } = {}) {
 function mockServer(onConn, { badAccept = false, status = 101 } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rexlink-'))
   const sock = path.join(dir, 's.sock')
-  const control = { pong: false, sockets: new Set() } // pong: answer the client's pings, as the real server does
+  const control = { pong: false, sockets: new Set() } // pong: answer the client's pings, as the real server does (true, or a function of the connection)
   const server = net.createServer((socket) => {
     let buf = Buffer.alloc(0)
     let upgraded = false
@@ -89,7 +97,7 @@ function mockServer(onConn, { badAccept = false, status = 101 } = {}) {
         const f = { opcode: buf[0] & 0x0f, fin: (buf[0] & 0x80) !== 0, masked, payload }
         buf = buf.subarray(off + (masked ? 4 : 0) + len)
         conn.frames.push(f)
-        if (f.opcode === 9 && control.pong) socket.write(frame(10, f.payload))
+        if (f.opcode === 9 && (typeof control.pong === 'function' ? control.pong(conn) : control.pong)) socket.write(frame(10, f.payload))
         if (conn.onFrame) conn.onFrame(f)
       }
     })
@@ -517,6 +525,73 @@ test('vt tracker: the unfinished sequence, at every split point', () => {
   assert.deepStrictEqual(altAt, altAt.map((_, k) => k >= on && k < off), 'alternate screen is tracked across chunks')
 })
 
+test('vt tracker: where bytes of our own can go without changing how the rest is read', () => {
+  const B = (piece) => (Buffer.isBuffer(piece) ? piece : Buffer.from(piece, 'utf8'))
+  const han = B('漢')
+  /** safePoint() for the last of `pieces`, fed one after the other. */
+  const at = (...pieces) => {
+    const t = new VtTracker()
+    for (const p of pieces) t.feed(B(p))
+    return t.safePoint(B(pieces[pieces.length - 1]))
+  }
+  // After a control character or a whole escape sequence, where the emulator remembers no character...
+  assert.strictEqual(at('one\r\n'), 5)
+  assert.strictEqual(at('\x1b[1mé'), 4, 'after the sequence, not after the é: an accent may follow that')
+  assert.strictEqual(at('x\x1b]0;title\x07é'), 11)
+  assert.strictEqual(at('é\té'), 3)
+  // ...or before an ASCII character, which depends on nothing before it.
+  assert.strictEqual(at('cafe'), 3, 'not after the e: U+0301 may follow')
+  assert.strictEqual(at('ab-'), 2, 'not after the dash: CSI 9 b may follow, which repeats it')
+  assert.strictEqual(at('กิน ข้าว'), 9, 'before the space')
+  assert.strictEqual(at('x'), 0)
+  // Never inside an escape sequence or a character, and never in the text of an unfinished string.
+  assert.strictEqual(at('abc\x1b[38;2;1'), 2)
+  assert.strictEqual(at(Buffer.concat([B('ab'), han.subarray(0, 2)])), 1, 'a character the piece cuts in two is not there yet')
+  assert.strictEqual(at(Buffer.concat([B('\n'), han.subarray(0, 1)])), 1)
+  assert.strictEqual(at('\x1b[0m▀\x1b[38;5;1'), 4, 'after the last whole sequence')
+  assert.strictEqual(at('a\x1b]8;;http://x/y z\x1b'), 0, 'the text of the string that the ESC is about to end is not plain text')
+  assert.strictEqual(at('\x1b]1337;File=:AAAA'), -1)
+  assert.strictEqual(at('\x1b]1337;File=:AAAA', 'BBBB BBBB'), -1, 'a piece that lies inside a string has no place')
+  assert.strictEqual(at('\x1b]1337;File=:AAAA', 'BB\x07กิ'), 3, 'until the string ends')
+  assert.strictEqual(at('\x1bPq#0;2;0;0;0', '~~\x18ก'), 3, 'CAN ends a string too')
+  // A piece with no such place: text with nothing in it but characters beyond ASCII.
+  assert.strictEqual(at('กินข้าว'), -1)
+  assert.strictEqual(at('e', '\u0301'), -1)
+  assert.strictEqual(at(han.subarray(0, 2)), -1)
+  assert.strictEqual(at(han.subarray(0, 2), Buffer.concat([han.subarray(2), B('é')])), -1)
+  assert.strictEqual(at(han.subarray(0, 2), Buffer.concat([han.subarray(2), B('é!')])), 3)
+  assert.strictEqual(at('x\x7fé'), 0, 'DEL is not a control character the emulator acts on')
+  assert.strictEqual(at(''), -1)
+  // At every cut of a stream into three: the place is between sequences and characters, and it follows a control
+  // character or a sequence, or precedes an ASCII character.
+  const stream = B('cafe\u0301 \x1b[1;31mre\u0301d\x1b]0;title é\x07กิน\r\n-\x1b[9b \x1bPdcs\x07still\x1b\\漢😀\x1b[?25l▀\x1b[38;2;1;2;3m▀\tx\x1b(B\x1b[38;2;1')
+  /** Is the end of `prefix` inside a sequence (the ESC that opens it included) or a character? */
+  const inside = (prefix) => {
+    const t = new VtTracker()
+    t.feed(prefix)
+    return t.pending().length > 0
+  }
+  let places = 0
+  for (let i = 0; i <= stream.length; i++) {
+    for (let j = i; j <= stream.length; j++) {
+      const t = new VtTracker()
+      t.feed(stream.subarray(0, i))
+      const piece = stream.subarray(i, j)
+      t.feed(piece)
+      const p = t.safePoint(piece)
+      if (p < 0) continue
+      places++
+      const where = `piece ${i}-${j}, place ${p}`
+      assert.ok(p <= piece.length && !inside(stream.subarray(0, i + p)), `${where}: between sequences and characters`)
+      const afterControl = p > 0 && piece[p - 1] < 0x20
+      const afterSequence = p > 0 && inside(stream.subarray(0, i + p - 1)) && piece[p - 1] < 0x80
+      const beforeAscii = p < piece.length && piece[p] < 0x7f && piece[p] !== 0x1b
+      assert.ok(afterControl || afterSequence || beforeAscii, `${where}: after a control character or a sequence, or before an ASCII character`)
+    }
+  }
+  assert.ok(places > 3000, `${places} places checked`)
+})
+
 test('input filter: terminal replies are recognised, keys are not', () => {
   const replies = ['\x1b[7;9R', '\x1b[1;1R', '\x1b[1;17R', '\x1b[?7;9R', '\x1b[?1;2c', '\x1b[>0;276;0c', '\x1b[0n', '\x1b[?997;1n', '\x1b[?2026;2$y', '\x1b[?0u', '\x1b[8;30;100t', '\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\', '\x1b]4;1;rgb:ff/00/00\x07', '\x1bP>|xterm.js(5.5.0)\x1b\\', '\x1bP1$r0m\x1b\\', '\x1b_Gi=1;OK\x1b\\']
   for (const r of replies) assert.strictEqual(replyLength(r + 'x', 0), r.length, JSON.stringify(r))
@@ -822,6 +897,90 @@ test('terminal: a failed open gives the block back; one terminal per block; reop
   srv.close()
 })
 
+test('terminal: taking a block, and a take that is answered only after dispose()', async () => {
+  let answerTake = null
+  let hold = false
+  const { srv, state } = await mockRex((c) => c.send(2, EMPTY_SNAPSHOT), {
+    onRequest: (msg, reply) => {
+      if (msg.method !== 'session.own_block' || !hold) return false
+      answerTake = () => reply({})
+      return true
+    },
+  })
+  const link = await connect({ socketPath: srv.sock })
+  const open = async (opts) => {
+    const term = await link.openTerminal({ sessionId: 's', blockId: 'b', ...opts })
+    // the mock's stream answers a close, so that the next open on this block does not wait for it
+    state.data.onFrame = (f) => {
+      if (f.opcode !== 8) return
+      state.data.send(8, f.payload)
+      state.data.socket.end()
+    }
+    await sleep(60) // painted
+    state.requests.length = 0
+    return term
+  }
+  const taken = async () => {
+    await waitFor(() => !!answerTake)
+    const answer = answerTake
+    answerTake = null
+    return answer
+  }
+
+  // 1. A viewer takes the block: the take, then the size it asked for. From then on dispose() gives the block up.
+  let term = await open({ cols: 80, rows: 24, own: false })
+  await term.takeOwnership()
+  assert.deepStrictEqual(names(state), ['session.own_block', 'block.method:resize'])
+  assert.strictEqual(term.own, true)
+  term.dispose()
+  await waitFor(() => names(state).includes('session.disown_block'))
+
+  // 2. dispose() while the take is on its way: nothing is given up then, because nothing is owned yet.
+  //    When the take is answered the terminal is closed, so the block is given up and no size is sent.
+  term = await open({ cols: 80, rows: 24, own: false })
+  hold = true
+  let taking = term.takeOwnership()
+  let answer = await taken()
+  term.dispose()
+  await sleep(30)
+  assert.deepStrictEqual(names(state), ['session.own_block'], 'not the owner yet: dispose() gives nothing up')
+  answer()
+  await taking
+  await waitFor(() => names(state).includes('session.disown_block'))
+  await sleep(30)
+  assert.deepStrictEqual(names(state), ['session.own_block', 'session.disown_block'], 'given up once the take was answered, and not resized')
+  assert.strictEqual(term.own, false)
+
+  // 3. The same, but a terminal opened on the block since then means to own it: the late answer must not give its block away.
+  hold = false
+  term = await open({ cols: 80, rows: 24, own: false })
+  hold = true
+  taking = term.takeOwnership()
+  answer = await taken()
+  term.dispose()
+  hold = false
+  const owner = await link.openTerminal({ sessionId: 's', blockId: 'b', cols: 80, rows: 24, own: true })
+  state.requests.length = 0
+  answer()
+  await taking
+  await sleep(50)
+  assert.ok(!names(state).includes('session.disown_block'), 'the block is the new terminal\'s')
+
+  // 4. A stream that dropped while the take was on its way keeps the block: the consumer opens it again.
+  owner._close({ reason: 'connection_lost' })
+  term = await open({ cols: 80, rows: 24, own: false })
+  hold = true
+  taking = term.takeOwnership()
+  answer = await taken()
+  term._close({ reason: 'connection_lost' })
+  answer()
+  await taking
+  await sleep(50)
+  assert.deepStrictEqual(names(state), ['session.own_block'])
+  link.close()
+  srv.close()
+})
+
 test('terminal: a REJECT fails openTerminal; dispose closes with 1000 and disowns', async () => {
   const { srv, state } = await mockRex((c) => c.send(2, EMPTY_SNAPSHOT))
   const link = await connect({ socketPath: srv.sock })
@@ -866,6 +1025,915 @@ test('terminal: a REJECT fails openTerminal; dispose closes with 1000 and disown
   await assert.rejects(link2.openTerminal({ sessionId: 's', blockId: 'b', cols: 1, rows: 1, own: false }), (e) => e.code === 'REX_DATA_REJECTED' && e.rejectReason === 1)
   link2.close()
   rejecting.close()
+})
+
+// --- pause and resume, flow control, the limited paint --------------------------------------
+
+/** Send `count` numbered chunks of `size` bytes on a mock stream, one every `gapMs`. Returns a function that stops it. */
+function sendChunks(conn, count, size, gapMs) {
+  let n = 0
+  const timer = setInterval(() => {
+    if (n >= count) return clearInterval(timer)
+    conn.send(2, Buffer.from(`<${String(n++).padStart(6, '0')}>`.padEnd(size, '.')))
+  }, gapMs)
+  return () => clearInterval(timer)
+}
+
+/** The numbers of the chunks in `text`, as sendChunks() sent them. */
+const chunkNumbers = (text) => [...text.matchAll(/<(\d{6})>/g)].map((m) => Number(m[1]))
+const inOrder = (numbers, count) => numbers.length === count && numbers.every((v, k) => v === k)
+
+/**
+ * Stands in for the consumer's emulator: keeps what 'data' brings and answers the acknowledgement
+ * queries through term.write(), one turn later as a real one would. With `auto` off the queries
+ * wait in `asked` until answer() is called.
+ */
+function emulator(term) {
+  const E = { text: '', auto: true, asked: [], log: [] }
+  term.on('snapshot', (i) => E.log.push('<' + i.reason + '>'))
+  term.on('flow', (i) => E.log.push('{' + i.state + (i.why ? ':' + i.why : '') + '}'))
+  term.on('message', (m) => E.log.push('(' + m.type + ')'))
+  term.on('data', (b) => {
+    const text = b.toString('latin1')
+    E.text += text
+    E.log.push(text)
+    for (const m of text.matchAll(/\x1b\[\?(\d+)\$p/g)) {
+      if (E.auto) setImmediate(() => term.write(`\x1b[?${m[1]};0$y`))
+      else E.asked.push(m[1])
+    }
+  })
+  /** Answer the queries asked so far: all of them, or only the newest (an answer covers the earlier ones). */
+  E.answer = (only) => {
+    const asked = E.asked.splice(0)
+    for (const n of only === 'newest' ? asked.slice(-1) : asked) term.write(`\x1b[?${n};0$y`)
+    return asked.length
+  }
+  /** `text` without the queries and the paints. */
+  E.plain = () => E.text.replace(/\x1b\[\?\d+\$p/g, '').split('\x1bcSCREEN').join('')
+  return E
+}
+
+const QUERY = /\x1b\[\?(\d+)\$p/g
+const waitUntil = async (what, ms, cond) => {
+  const until = Date.now() + ms
+  while (!cond()) {
+    if (Date.now() > until) throw new Error(`timed out waiting for: ${what}`)
+    await sleep(5)
+  }
+}
+
+test('stream: pause() stops the reading and resume() carries on where it stopped, with nothing lost', async () => {
+  let stream
+  const { srv, m } = await mockRex((c) => {
+    stream = c
+    c.send(2, EMPTY_SNAPSHOT)
+  })
+  const link = await connect({ socketPath: srv.sock })
+  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false })
+  const got = []
+  let text = ''
+  term.on('data', (b) => (text += b.toString('latin1')))
+  term.on('message', (msg) => got.push(msg.type))
+  await sleep(80)
+  sendChunks(stream, 150, 4000, 2)
+  await sleep(60)
+  term.pause()
+  assert.strictEqual(term.paused, true)
+  await sleep(30) // what was read already has been handed over by now
+  const during = chunkNumbers(text).length
+  stream.send(2, Buffer.from(m({ type: 'resize', cols: 90, rows: 30 }), 'latin1'))
+  await sleep(250)
+  assert.ok(during > 0 && during < 150, `some chunks arrived before the pause (${during})`)
+  assert.strictEqual(chunkNumbers(text).length, during, 'nothing arrives while paused')
+  assert.deepStrictEqual(got, [], "Rex's own messages wait as well")
+  term.pause() // a second pause changes nothing
+  term.resume()
+  assert.strictEqual(term.paused, false)
+  await waitUntil('the rest of the stream', 3000, () => chunkNumbers(text).length === 150 && got.length === 1)
+  assert.ok(inOrder(chunkNumbers(text), 150), 'every chunk arrived once, in order')
+  assert.strictEqual(text.split('\x1bcSCREEN').join('').length, 150 * 4000, 'and every byte')
+  assert.deepStrictEqual(got, ['resize'])
+  link.close()
+  srv.close()
+})
+
+test('keepalive: a paused stream is not given up, and is watched again once it is read', async () => {
+  const { srv, state } = await mockRex((c) => c.send(2, EMPTY_SNAPSHOT))
+  srv.control.pong = true
+  const link = await connect({ socketPath: srv.sock, keepaliveMs: 100, keepaliveTimeoutMs: 80 })
+  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false })
+  let closed = null
+  term.on('close', (info) => (closed = info))
+  await sleep(250)
+  const pingsBefore = state.data.frames.filter((f) => f.opcode === 9).length
+  assert.ok(pingsBefore >= 1 && !term.closed, 'pinged and open before the pause')
+  term.pause()
+  await sleep(700) // seven keepalive periods in which no pong can be read
+  assert.strictEqual(term.closed, false, 'not reading is not taken for a dead server')
+  assert.ok(state.data.frames.filter((f) => f.opcode === 9).length <= pingsBefore + 1, 'and it is not pinged meanwhile')
+  assert.strictEqual(link.closed, false)
+  term.resume()
+  await sleep(350)
+  assert.strictEqual(term.closed, false, 'read again, and the answered pings keep it open')
+  assert.ok(state.data.frames.filter((f) => f.opcode === 9).length > pingsBefore + 1, 'pinged again after resume()')
+  // A stream that really stops answering is still noticed, but only while it is being read.
+  term.pause()
+  srv.control.pong = (c) => c.path === '/api/control'
+  await sleep(500)
+  assert.strictEqual(term.closed, false)
+  term.resume()
+  await waitUntil('the frozen stream to be given up', 2000, () => closed !== null)
+  assert.deepStrictEqual([closed.reason, closed.error.code], ['connection_lost', 'REX_UNRESPONSIVE'])
+  assert.strictEqual(link.closed, false)
+  link.close()
+  srv.close()
+})
+
+test('stream: dispose() and a block that closes while paused', async () => {
+  let stream
+  const { srv, state } = await mockRex((c) => {
+    stream = c
+    c.send(2, EMPTY_SNAPSHOT)
+    c.onFrame = (f) => {
+      if (f.opcode !== 8) return
+      state.closeCodes = (state.closeCodes || []).concat(f.payload.readUInt16BE(0))
+      c.send(8, f.payload)
+      c.socket.end()
+    }
+  })
+  const link = await connect({ socketPath: srv.sock })
+  // 1. dispose() while paused: the close handshake still completes at once, and the block can be opened again.
+  let term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false })
+  await sleep(60)
+  term.pause()
+  stream.send(2, Buffer.alloc(200000, 0x61))
+  const t0 = Date.now()
+  const closed = new Promise((r) => term.on('close', r))
+  term.dispose()
+  assert.deepStrictEqual(await closed, { reason: 'disposed' })
+  term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false })
+  assert.ok(Date.now() - t0 < 1000, `reopened ${Date.now() - t0} ms after dispose(), without waiting for the close timer`)
+  assert.deepStrictEqual(state.closeCodes, [1000])
+  // 2. The block closes in Rex while the stream is paused: reported as soon as it is read again.
+  let info = null
+  let text = ''
+  term.on('data', (b) => (text += b.toString('latin1')))
+  term.on('close', (i) => (info = i))
+  await sleep(60)
+  term.pause()
+  stream.send(2, Buffer.from('last words'))
+  stream.send(8, Buffer.concat([Buffer.from([0x0f, 0xa0]), Buffer.from('block closed')]))
+  await sleep(150)
+  assert.strictEqual(info, null, 'not seen while paused')
+  term.resume()
+  await waitUntil('the close', 2000, () => info !== null)
+  assert.deepStrictEqual(info, { reason: 'block_closed', code: 4000, wsReason: 'block closed' })
+  assert.ok(text.endsWith('last words'), 'what came before the close is still delivered')
+  term.resume() // after the close: nothing happens
+  link.close()
+  srv.close()
+})
+
+test('flow: a query goes where it changes nothing, inside a piece of output if need be', async () => {
+  let stream
+  const { srv } = await mockRex((c) => {
+    stream = c
+    c.send(2, EMPTY_SNAPSHOT)
+  })
+  const link = await connect({ socketPath: srv.sock })
+  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false, flow: { every: 1000 } })
+  const E = emulator(term)
+  await sleep(100)
+  const L = (text) => Buffer.from(text, 'utf8').toString('latin1') // as E.text has it
+  const q = (n) => `\x1b[?${2000000 + n}$p`
+  let n = 0 // queries so far, the one after the paint included
+  let seen = E.text.length
+  /** Send pieces (each its own message) and return what reached the emulator for them. */
+  const sent = async (...pieces) => {
+    for (const p of pieces) stream.send(2, Buffer.from(p, 'utf8'))
+    await sleep(25)
+    const got = E.text.slice(seen)
+    seen = E.text.length
+    return got
+  }
+  const fill = 'x'.repeat(997) + '\r\n ' // 1,000 bytes: the next piece is due a query
+  assert.strictEqual(E.text, '\x1bcSCREEN' + q(n++))
+  // At the end of a line: after the line feed.
+  assert.strictEqual(await sent('a'.repeat(600)), 'a'.repeat(600), 'none before 1,000 bytes')
+  assert.strictEqual(await sent('b'.repeat(398) + '\r\n'), 'b'.repeat(398) + '\r\n' + q(n++))
+  // A piece that ends in a character an accent may follow (it comes with the next piece): before that character.
+  assert.strictEqual(await sent(fill + 'cafe', '\u0301 au lait'), fill + 'caf' + q(n++) + 'e' + L('\u0301 au lait'))
+  // The same for a character that the next piece repeats (CSI 9 b, as ncurses draws a run).
+  assert.strictEqual(await sent(fill + '+-', '\x1b[9b+'), fill + '+' + q(n++) + '-\x1b[9b+')
+  // A piece that ends inside an escape sequence, or inside a character: in the text before it.
+  assert.strictEqual(await sent(fill + 'ab\x1b[38;2;1', ';2;3mc'), fill + 'a' + q(n++) + 'b\x1b[38;2;1;2;3mc')
+  const han = Buffer.from('漢')
+  stream.send(2, Buffer.concat([Buffer.from(fill + 'ab'), han.subarray(0, 2)]))
+  assert.strictEqual(await sent(), fill + 'a' + q(n++) + 'b' + han.subarray(0, 2).toString('latin1'))
+  stream.send(2, han.subarray(2))
+  assert.strictEqual(await sent(), han.subarray(2).toString('latin1'))
+  // Colour for every cell and no ASCII between: after the last whole sequence.
+  const cell = '\x1b[38;5;196m▀'
+  assert.strictEqual(await sent(cell.repeat(100) + '\x1b[38;5;2'), L(cell.repeat(99)) + '\x1b[38;5;196m' + q(n++) + L('▀') + '\x1b[38;5;2')
+  await sent('m\r\n')
+  // No place at all: inside one long string, and in text with nothing but characters beyond ASCII. The query waits.
+  const image = '\x1b]1337;File=inline=1:' + 'QUJD'.repeat(500)
+  assert.strictEqual(await sent(image, 'QUJD'.repeat(500)), image + 'QUJD'.repeat(500), 'none inside the string, however long it is')
+  assert.strictEqual(await sent('QUJD\x07กิน'), 'QUJD\x07' + q(n++) + L('กิน'), 'but straight after it')
+  assert.strictEqual(await sent('ข้าว'.repeat(100)), L('ข้าว'.repeat(100)))
+  assert.strictEqual(await sent('ก'.repeat(300) + ' น้ำ'), L('ก'.repeat(300)) + q(n++) + L(' น้ำ'))
+  assert.strictEqual(E.text.match(QUERY).length, n)
+  assert.deepStrictEqual([n, term.flow.marks, term.flow.acks, term.flow.holds, term.flow.drops], [9, 9, 9, 0, 0])
+  link.close()
+  srv.close()
+})
+
+test('flow: the answers are taken out of the input', async () => {
+  let stream
+  const { srv, state } = await mockRex((c) => {
+    stream = c
+    c.send(2, EMPTY_SNAPSHOT)
+  })
+  const link = await connect({ socketPath: srv.sock })
+  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false, flow: { every: 1000 } })
+  const E = emulator(term)
+  E.auto = false
+  await sleep(100)
+  // The paint is followed by a query straight away: the first answer shows that the emulator answers at all.
+  assert.strictEqual(E.text, '\x1bcSCREEN\x1b[?2000000$p')
+  assert.deepStrictEqual([term.flow.proven, term.flow.unacked, term.flow.open], [false, E.text.length, 1])
+  stream.send(2, Buffer.from('a'.repeat(998) + '\r\n'))
+  await sleep(20)
+  assert.strictEqual(E.text, '\x1bcSCREEN\x1b[?2000000$p' + 'a'.repeat(998) + '\r\n\x1b[?2000001$p')
+  stream.send(2, Buffer.from('e'.repeat(999)))
+  await sleep(20)
+  assert.strictEqual(E.text.match(QUERY).length, 2, 'and not before another 1,000 bytes')
+  const before = term.flow.unacked
+  // Answers come back as input, mixed with typing, with replies to a program's own queries, and with
+  // an answer to a query that is not open (a number of ours that was answered before, or never asked).
+  term.write('ty\x1b[?2000001;0$ype')
+  term.write('\x1b[?2026;2$y')
+  term.write('\x1b[?2000777;0$y')
+  term.write('d\r')
+  await sleep(60)
+  assert.strictEqual(state.writes.join(''), 'typed\r', 'only what was typed reaches the program')
+  assert.deepStrictEqual([term.flow.proven, term.flow.unacked, term.flow.open, term.flow.acks], [true, 999, 0, 1], 'one answer acknowledges the earlier query as well')
+  assert.ok(before > 2000)
+  // Only an answer to a query that is open is taken. Pasted text that looks like one stays in the paste
+  // (the reply filter leaves a paste alone), unless that very query is open at that moment.
+  term.write('\x1b[200~x\x1b[?2000001;0$y\x1b[5n\x1b[201~')
+  stream.send(2, Buffer.from('\n'))
+  await sleep(60)
+  assert.strictEqual(E.text.match(QUERY).length, 3)
+  term.write('\x1b[200~\x1b[?2000002;0$yz\x1b[201~')
+  await sleep(60)
+  assert.strictEqual(state.writes.join(''), 'typed\r\x1b[200~x\x1b[?2000001;0$y\x1b[5n\x1b[201~\x1b[200~z\x1b[201~')
+  assert.strictEqual(term.flow.unacked, 0)
+  assert.deepStrictEqual([term.flow.holds, term.flow.drops, term.paused], [0, 0, false])
+  link.close()
+  srv.close()
+})
+
+test('flow: the stream is held above the high-water mark and read again below the low one; typing is not held', async () => {
+  let stream
+  const { srv, state } = await mockRex((c) => {
+    stream = c
+    c.send(2, EMPTY_SNAPSHOT)
+  })
+  const link = await connect({ socketPath: srv.sock })
+  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: true })
+  term.setFlow({ every: 4000, high: 40000, low: 12000, stallMs: 5000 })
+  const E = emulator(term)
+  await sleep(100)
+  assert.strictEqual(term.flow.proven, true)
+  E.auto = false // from here on the emulator falls behind
+  sendChunks(stream, 300, 4000, 1)
+  await waitUntil('the stream to be held', 3000, () => term.paused)
+  await sleep(100)
+  const held = chunkNumbers(E.text).length
+  assert.ok(held >= 10 && held <= 10 + 17, `held after ${held} chunks: the mark plus what one socket read brings (at most 64 KiB)`)
+  assert.strictEqual(term.flow.state, 'holding')
+  assert.ok(term.flow.unacked > 40000 && term.flow.unacked <= 40000 + 70000, `unacknowledged: ${term.flow.unacked}`)
+  term.write('\x03') // Ctrl-C goes out on the control connection, which is not held
+  await sleep(40)
+  assert.deepStrictEqual(state.writes, ['\x03'])
+  assert.strictEqual(chunkNumbers(E.text).length, held, 'nothing more is read while held')
+  // The emulator works some of it off: not enough to read again, then enough.
+  const asked = E.asked.splice(0)
+  let answered = 0
+  for (;;) {
+    term.write(`\x1b[?${asked[answered++]};0$y`)
+    if (term.flow.unacked < 12000) break
+    assert.strictEqual(term.paused, true, `still held with ${term.flow.unacked} unacknowledged`)
+  }
+  assert.ok(answered >= 5 && !term.paused && term.flow.state === 'flowing', 'read again below the low-water mark')
+  E.auto = true
+  for (const n of asked.slice(answered)) term.write(`\x1b[?${n};0$y`)
+  await waitUntil('the rest of the stream', 5000, () => chunkNumbers(E.text).length === 300)
+  assert.ok(inOrder(chunkNumbers(E.text), 300), 'every chunk arrived once, in order')
+  assert.strictEqual(E.plain().length, 300 * 4000, 'nothing was dropped')
+  const f = term.flow
+  assert.ok(f.holds >= 1 && f.stalls === 0 && f.drops === 0 && f.droppedBytes === 0, JSON.stringify(f))
+  assert.ok(f.peak <= 40000 + 70000, `the most that was ever unacknowledged: ${f.peak}`)
+  assert.ok(!E.log.some((e) => e.startsWith('{')), 'no flow event for an emulator that keeps up')
+  // dispose() while the stream is held: it ends there, and the hold's timer is gone with it.
+  E.auto = false
+  term._flow.gapMs = 100
+  sendChunks(stream, 300, 4000, 1)
+  await waitUntil('the stream to be held again', 3000, () => term.paused && term.flow.state === 'holding')
+  const events = E.log.length
+  term.dispose()
+  assert.deepStrictEqual([term.closed, term.paused, term._flow.holdTimer], [true, false, null])
+  await sleep(300) // longer than a hold goes without an answer
+  assert.deepStrictEqual([E.log.length, term.flow.state, term.flow.stalls, term.flow.drops], [events, 'holding', 0, 0], 'nothing is written or judged after dispose()')
+  link.close()
+  srv.close()
+})
+
+test('flow: an emulator that does not keep up is not waited for: output is dropped, and the screen painted again when it has caught up', async () => {
+  let stream
+  let formats = 0
+  const { srv, state, m } = await mockRex(
+    (c) => {
+      stream = c
+      c.send(2, EMPTY_SNAPSHOT)
+    },
+    {
+      onRequest: (msg, reply) => {
+        if (msg.method !== 'block.method' || msg.payload.method !== 'format') return false
+        formats++
+        setTimeout(() => reply({ content: 'SCREEN', total: 6, eof: true }), 20)
+        return true
+      },
+    },
+  )
+  const link = await connect({ socketPath: srv.sock })
+  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: true, flow: { every: 4000, high: 40000, low: 12000, gapMs: 150, stallMs: 5000, redrawMs: 0, probeMs: 120, notice: '[skipping]' } })
+  const E = emulator(term)
+  await sleep(100)
+  E.auto = false
+  const stop = sendChunks(stream, 100000, 2000, 4) // a program that does not stop printing
+  await waitUntil('the stream to be held', 3000, () => term.paused)
+  const heldAt = Date.now()
+  await waitUntil('holding to be given up', 3000, () => !term.paused)
+  assert.ok(Date.now() - heldAt >= 100 && Date.now() - heldAt < 1500, `held for ${Date.now() - heldAt} ms: about gapMs, in which no acknowledgement came`)
+  assert.strictEqual(term.flow.state, 'dropping')
+  assert.ok(/\[skipping\]\x1b\[\?\d+\$p$/.test(E.text), 'the notice is written once, followed by a query')
+  const shown = E.text.length
+  // While output is dropped Rex's own messages still arrive, and so does typing.
+  stream.send(2, Buffer.from(m({ type: 'resize', cols: 77, rows: 20, owner: 'client:other' }) + m({ type: 'theme', background: '202020' }), 'latin1'))
+  term.write('q')
+  await sleep(300)
+  assert.deepStrictEqual([term.size.cols, term.theme.background], [77, '202020'])
+  assert.deepStrictEqual(state.writes, ['q'])
+  assert.ok(term.flow.droppedBytes > 40000, `dropped so far: ${term.flow.droppedBytes}`)
+  // Nothing but a repeated query goes to the emulator meanwhile (in case an answer went missing).
+  const since = E.text.slice(shown)
+  assert.ok(since.length > 0 && since.replace(QUERY, '') === '', `only queries after the notice: ${JSON.stringify(since.slice(0, 60))}`)
+  assert.strictEqual(formats, 1, 'no repaint while the emulator is behind')
+  // The answer to the query that followed the notice is lost; a later one is answered: the emulator has caught up.
+  assert.ok(E.asked.length >= 3)
+  E.auto = true // from the repaint on it keeps up
+  E.answer('newest')
+  await waitUntil('the repaint', 3000, () => term.flow.state === 'flowing' && E.log.includes('<refresh>'))
+  assert.ok(formats >= 2)
+  await sleep(100)
+  const log = E.log.join('')
+  assert.ok(/\{dropping:stalled\}/.test(log) && /\{flowing\}<refresh>\x1bcSCREEN\x1b\[\?\d+\$p<\d{6}>/.test(log), 'dropping, then caught up, the paint, a query, and the output that follows the paint')
+  assert.deepStrictEqual(E.log.filter((e) => e === '(resize)' || e === '(theme)'), ['(resize)', '(theme)'])
+  const after = chunkNumbers(log.slice(log.indexOf('<refresh>')))
+  assert.ok(after.length > 10 && after.every((v, k) => k === 0 || v === after[k - 1] + 1), 'after the paint the stream is handed on again without a gap')
+  const before = chunkNumbers(log.slice(0, log.indexOf('{dropping')))
+  assert.ok(after[0] > before[before.length - 1] + 20, 'what came in between was dropped')
+  const f = term.flow
+  assert.deepStrictEqual([f.holds, f.stalls, f.drops, f.repaints], [1, 1, 1, 1])
+  // It has not shown since that it keeps up, so the next backlog is dropped at once: the program is not held again.
+  assert.strictEqual(f.slow, true)
+  /** Let a backlog build up and be dropped, then have the emulator catch up after `pauseMs`. */
+  const cycle = async (pauseMs) => {
+    E.auto = false
+    await waitUntil('output to be dropped again', 3000, () => term.flow.state === 'dropping')
+    assert.strictEqual(term.paused, false, 'without holding first')
+    await sleep(pauseMs)
+    E.auto = true
+    E.answer()
+    await waitUntil('the repaint', 3000, () => term.flow.state !== 'dropping')
+  }
+  await cycle(0)
+  assert.ok(E.log.includes('{dropping:slow}'))
+  await cycle(0)
+  await cycle(120) // caught up, but only after a pause: that does not count
+  await cycle(0)
+  await cycle(0)
+  assert.deepStrictEqual([term.flow.slow, term.flow.holds, term.flow.stalls, term.flow.drops], [true, 1, 1, 6], 'still not held after two steady catch-ups')
+  // Three times in a row its acknowledgements came without a pause: it keeps up again, and may be held.
+  await cycle(0)
+  assert.strictEqual(term.flow.slow, false)
+  E.auto = false
+  await waitUntil('a hold', 3000, () => term.paused)
+  assert.deepStrictEqual([term.flow.holds, term.flow.drops, term.flow.state], [2, 7, 'holding'])
+  // A hold also ends when it has lasted stallMs, however steadily the acknowledgements come.
+  term._flow.stallMs = 300
+  term._flow.holdStart = process.uptime() * 1000
+  const t1 = Date.now()
+  while (term.paused && Date.now() - t1 < 2000) {
+    if (E.asked.length > 1) term.write(`\x1b[?${E.asked.shift()};0$y`) // one at a time, never down to the low-water mark
+    await sleep(40)
+  }
+  assert.ok(Date.now() - t1 >= 250 && Date.now() - t1 < 1200, `held for ${Date.now() - t1} ms while answers kept coming`)
+  assert.deepStrictEqual([term.flow.state, term.flow.stalls, term.flow.slow], ['dropping', 2, true])
+  stop()
+  // dispose() while output is dropped: the timers are gone and nothing fires later.
+  const events = E.log.length
+  term.dispose()
+  await sleep(400)
+  assert.deepStrictEqual([term.closed, term.paused, E.log.length], [true, false, events])
+  link.close()
+  srv.close()
+})
+
+test('flow: a viewer never stops the reading; an emulator that never answers is left as it was, unless it is known to answer; queries far apart', async () => {
+  for (const what of ['viewer', 'silent', 'known', 'late', 'coarse']) {
+    let stream
+    const { srv } = await mockRex((c) => {
+      stream = c
+      c.send(2, EMPTY_SNAPSHOT)
+    })
+    const link = await connect({ socketPath: srv.sock })
+    let owner = what !== 'viewer' && what !== 'late'
+    // Bursts far smaller than the flood below, so that pacing would show wherever it applies.
+    const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false, flow: { every: what === 'coarse' ? 1e9 : 4000, high: 40000, low: 12000, burst: 8000, burstMs: 5, stallMs: what === 'coarse' ? 5000 : 100, redrawMs: 0, proven: what === 'known', hold: () => owner } })
+    const E = emulator(term)
+    E.auto = what === 'viewer' || what === 'coarse'
+    // Every time the reading of the stream is stopped, for whatever reason (a hold, or the pause between bursts).
+    let pauses = 0
+    const pause = term._pause
+    term._pause = function (why) {
+      pauses++
+      return pause.call(this, why)
+    }
+    await sleep(100)
+    if (what !== 'coarse') E.auto = false
+    /** 1.6 MB at once, as a flood arrives: 400 messages in one write. */
+    const flood = () => stream.socket.write(Buffer.concat(Array.from({ length: 400 }, (_, n) => frame(2, Buffer.from(`<${String(n).padStart(6, '0')}>`.padEnd(4000, '.'))))))
+    if (what === 'viewer') {
+      assert.strictEqual(term.flow.proven, true)
+      flood()
+      await waitUntil('output to be dropped', 3000, () => term.flow.state === 'dropping')
+      assert.ok(E.log.includes('{dropping:viewer}'))
+      assert.deepStrictEqual([term.flow.holds, pauses], [0, 0], 'dropped at once: never held, and not paced either')
+      // The same tab once it owns the terminal: held.
+      owner = true
+      E.answer()
+      await waitUntil('the repaint', 3000, () => term.flow.state !== 'dropping')
+      const stop = sendChunks(stream, 400, 4000, 1)
+      await waitUntil('a hold', 3000, () => term.flow.holds === 1)
+      stop()
+    } else if (what === 'silent') {
+      flood()
+      await waitUntil('all of it', 5000, () => chunkNumbers(E.text).length === 400)
+      assert.ok(inOrder(chunkNumbers(E.text), 400), 'everything is handed on')
+      const f = term.flow
+      assert.deepStrictEqual([f.proven, f.holds, f.drops, pauses], [false, 0, 0, 0], 'the reading was never stopped, not even between bursts')
+      assert.ok(f.unacked > 1600000 && f.open > 100, 'although far more than the high-water mark is unacknowledged')
+    } else if (what === 'known') {
+      // The consumer says this emulator answers (it did on an earlier stream of the same tab): held from the start.
+      assert.deepStrictEqual([term.flow.proven, term.flow.acks], [true, 0])
+      flood()
+      await waitUntil('a hold', 3000, () => term.flow.holds === 1)
+      assert.ok(pauses >= 1 && term.flow.acks === 0, 'before any answer on this stream')
+      assert.ok(chunkNumbers(E.text).length < 400)
+    } else if (what === 'late') {
+      // The first answer comes after a flood has passed: what waits in the emulator by then is a backlog like any other.
+      flood()
+      await waitUntil('all of it', 5000, () => chunkNumbers(E.text).length === 400)
+      assert.deepStrictEqual([term.flow.proven, term.flow.state, term.flow.drops], [false, 'flowing', 0])
+      term.write(`\x1b[?${E.asked.shift()};0$y`) // the query that followed the paint
+      assert.deepStrictEqual([term.flow.proven, term.flow.state], [true, 'dropping'])
+      assert.ok(E.log.includes('{dropping:viewer}'))
+      E.auto = true
+      E.answer()
+      await waitUntil('the repaint', 3000, () => term.flow.state === 'flowing' && E.log.includes('<refresh>'))
+      assert.strictEqual(term.flow.repaints, 1)
+    } else {
+      // Queries are due only once the backlog is over the mark with none open. The stream is never held on
+      // account of output it could not be asked about, and what waits stays bounded all the same.
+      const stop = sendChunks(stream, 400, 4000, 1)
+      await waitUntil('all of it', 5000, () => chunkNumbers(E.text).length === 400)
+      stop()
+      assert.ok(inOrder(chunkNumbers(E.text), 400))
+      const f = term.flow
+      assert.ok(f.marks >= 10 && f.stalls === 0 && f.drops === 0, JSON.stringify(f))
+      assert.ok(f.peak <= 2 * 40000 + 70000, `peak ${f.peak}`)
+    }
+    link.close()
+    srv.close()
+  }
+})
+
+test('flow: a paint is no backlog, however large: it is not held back, dropped, or held against the emulator', async () => {
+  let stream
+  let formats = 0
+  let owner = false
+  const screen = '\x1b[?2004h\x1b[H' + ('x'.repeat(78) + '\r\n').repeat(1250) + 'end\x1b[5;5H' // 100 KB, two and a half times the mark below
+  const { srv } = await mockRex(
+    (c) => {
+      stream = c
+      c.send(2, EMPTY_SNAPSHOT)
+    },
+    {
+      onRequest: (msg, reply) => {
+        if (msg.method !== 'block.method' || msg.payload.method !== 'format') return false
+        formats++
+        setTimeout(() => reply({ content: screen, total: screen.length, eof: true }), 10)
+        return true
+      },
+    },
+  )
+  const link = await connect({ socketPath: srv.sock })
+  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false, flow: { every: 4000, high: 40000, low: 12000, gapMs: 100, stallMs: 600, redrawMs: 0, probeMs: 100, notice: '[skipping]', hold: () => owner } })
+  const E = emulator(term)
+  await waitUntil('the first answer', 3000, () => term.flow.proven)
+  const quiet = async (what) => {
+    const before = formats
+    await sleep(350) // several rounds of dropping and repainting, if a paint set them off
+    assert.deepStrictEqual([formats - before, term.flow.state, term.paused], [0, 'flowing', false], what)
+  }
+  // 1. A tab that only views the terminal: the paint is over the mark, and nothing follows from that.
+  await term.refresh()
+  await quiet('a viewer is not sent into dropping and repainting by its own paint')
+  assert.deepStrictEqual([formats, term.flow.drops, term.flow.holds, E.text.includes('[skipping]')], [2, 0, 0, false])
+  // Output that follows a paint is counted from the paint on...
+  E.auto = false
+  await term.refresh()
+  stream.send(2, Buffer.from('y'.repeat(3998) + '\r\n'))
+  await sleep(50)
+  assert.deepStrictEqual([term.flow.state, term.flow.drops], ['flowing', 0], 'a little output behind an unacknowledged paint is no backlog either')
+  // ...and is a backlog once there is more than the mark of it. The repaint that ends the dropping starts none.
+  sendChunks(stream, 12, 4000, 1)
+  await waitUntil('output to be dropped', 3000, () => term.flow.state === 'dropping')
+  assert.ok(E.log.includes('{dropping:viewer}'))
+  await sleep(50) // the rest of that output has arrived: none comes during the repaint, which would bring a second one
+  E.auto = true
+  E.answer()
+  await waitUntil('the repaint', 3000, () => term.flow.state === 'flowing' && term.flow.repaints === 1)
+  await quiet('the repaint is not a backlog')
+  assert.strictEqual(term.flow.drops, 1)
+  // 2. An owner whose emulator did not keep up lately: the same.
+  owner = true
+  term._flow.slow = true
+  await term.refresh()
+  await quiet('nor is a paint dropped for an emulator that has been slow')
+  assert.strictEqual(term.flow.drops, 1)
+  // 3. An owner, held because output followed a paint the emulator is still working through. No answer can
+  // come during that, so the silence is not taken for a window that does not draw: only the length of the hold counts.
+  term._flow.slow = false
+  E.auto = false
+  await term.refresh()
+  sendChunks(stream, 15, 4000, 1)
+  await waitUntil('the stream to be held', 3000, () => term.paused && term.flow.state === 'holding')
+  const t0 = Date.now()
+  await sleep(300) // three times gapMs
+  assert.deepStrictEqual([term.flow.state, term.flow.stalls], ['holding', 0], 'still held: the paint has not been acknowledged')
+  await waitUntil('holding to be given up', 3000, () => term.flow.state === 'dropping')
+  assert.ok(Date.now() - t0 >= 450 && Date.now() - t0 < 1500, `held for ${Date.now() - t0} ms: stallMs`)
+  assert.ok(E.log.includes('{dropping:stalled}'))
+  link.close()
+  srv.close()
+})
+
+test('flow: output that has no place for a query is no backlog while every query has been answered', async () => {
+  for (const own of [true, false]) {
+    let stream
+    const { srv } = await mockRex((c) => {
+      stream = c
+      c.send(2, EMPTY_SNAPSHOT)
+    })
+    const link = await connect({ socketPath: srv.sock })
+    const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own, flow: { every: 4000, high: 40000, low: 12000, gapMs: 100, stallMs: 600, redrawMs: 0, probeMs: 100, notice: '[skipping]', hold: own } })
+    const E = emulator(term)
+    await waitUntil('the first answer', 3000, () => term.flow.proven)
+    const who = own ? 'owner' : 'viewer'
+    /** Send `text` in messages of 4,000 bytes, one every millisecond. */
+    const send = (text) => {
+      const bytes = Buffer.from(text, 'latin1')
+      let at = 0
+      const timer = setInterval(() => {
+        if (at >= bytes.length) return clearInterval(timer)
+        stream.send(2, bytes.subarray(at, (at += 4000)))
+      }, 1)
+    }
+    // 1. One escape string of five times the mark (an inline image), to an emulator that answers at once: it arrives whole.
+    const image = '\x1b]1337;File=inline=1:' + 'QUJD'.repeat(50000) + '\x07'
+    send('before\r\n' + image + 'after\r\n')
+    await waitUntil('the end of it', 5000, () => E.text.includes('after\r\n'))
+    assert.ok(E.text.includes(image), `${who}: the string reaches the emulator whole, with nothing of ours inside it`)
+    await sleep(150) // longer than gapMs
+    let f = term.flow
+    assert.deepStrictEqual([f.state, f.holds, f.stalls, f.drops, f.droppedBytes, f.slow, E.text.includes('[skipping]')], ['flowing', 0, 0, 0, 0, false, false], `${who}: ${JSON.stringify(f)}`)
+    assert.ok(f.unacked < 4000 && f.peak > 200000, `${who}: and all of it is acknowledged afterwards (${f.unacked} left, peak ${f.peak})`)
+    // 2. A hold that began with queries open ends when they are all answered, however much has followed the last of them.
+    if (own) {
+      E.auto = false
+      send(('z'.repeat(3998) + '\r\n').repeat(5) + '\x1b]1337;File=inline=1:' + 'QUJD'.repeat(10000))
+      await waitUntil('the stream to be held', 3000, () => term.paused && term.flow.state === 'holding')
+      await sleep(30)
+      assert.ok(E.asked.length >= 5 && term.flow.unacked > 40000)
+      E.answer()
+      f = term.flow
+      assert.deepStrictEqual([f.state, f.open, term.paused], ['flowing', 0, false], 'read again: there is no query left to wait for')
+      assert.ok(f.unacked >= 12000, `although ${f.unacked} bytes are unacknowledged, more than the low-water mark`)
+      E.auto = true
+      send('QUJD'.repeat(20000) + '\x07done\r\n')
+      await waitUntil('the end of it', 5000, () => E.text.includes('done\r\n'))
+      await sleep(150)
+      f = term.flow
+      assert.deepStrictEqual([f.state, f.holds, f.stalls, f.drops], ['flowing', 1, 0, 0], JSON.stringify(f))
+    }
+    // 3. The same string to an emulator that has a query open and does not answer it: that one is behind.
+    E.auto = false
+    send('z'.repeat(3998) + '\r\n' + image + 'after\r\n')
+    await waitUntil('output to be dropped', 3000, () => term.flow.state === 'dropping')
+    assert.ok(E.log.includes(own ? '{dropping:stalled}' : '{dropping:viewer}'))
+    link.close()
+    srv.close()
+  }
+})
+
+test('flow: the paints come as without it, each followed by a query; one that is due while output is dropped waits for the emulator', async () => {
+  let stream
+  let formats = 0
+  const { srv } = await mockRex(
+    (c) => {
+      stream = c
+      c.send(2, EMPTY_SNAPSHOT)
+    },
+    {
+      onRequest: (msg, reply) => {
+        if (msg.method !== 'block.method' || msg.payload.method !== 'format') return false
+        const n = formats++
+        setTimeout(() => reply({ content: n === 0 ? '\x1b[?1049h\x1b[HEDITOR' : `PRIMARY${n}`, eof: true }), 10)
+        return true
+      },
+    },
+  )
+  const link = await connect({ socketPath: srv.sock })
+  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: true, flow: { every: 4000, high: 40000, low: 12000, gapMs: 100, redrawMs: 0, probeMs: 100 } })
+  const E = emulator(term)
+  await sleep(80)
+  // Painted on the alternate screen; the program leaves it: painted again, as without flow control.
+  stream.send(2, Buffer.from('redraw\x1b[?10', 'latin1'))
+  stream.send(2, Buffer.from('49lprompt$ ', 'latin1'))
+  await sleep(80)
+  assert.strictEqual(E.log.join(''), '<open>\x1bc\x1b[?1049h\x1b[HEDITOR\x1b[?2000000$predraw\x1b[?1049lprompt$ <screen>\x1bcPRIMARY1\x1b[?2000001$p')
+  assert.deepStrictEqual(term.lastPaint, { reason: 'screen', bytes: 10 })
+  // refresh() while output arrives: held, replayed after the paint, and painted once more when the stream is quiet.
+  const painted = term.refresh()
+  stream.send(2, Buffer.from('during;'))
+  await painted
+  await sleep(250)
+  assert.ok(E.log.join('').endsWith('<refresh>\x1bcPRIMARY2\x1b[?2000002$pduring;<verify>\x1bcPRIMARY3\x1b[?2000003$p'), JSON.stringify(E.log.slice(-8)))
+  assert.deepStrictEqual([term.flow.unacked, term.flow.acks], [0, 4])
+  // Output is being dropped (the emulator stopped answering), and a paint falls due (here the consumer asks for
+  // one): nothing is painted until the emulator has caught up, and then it is the newest screen.
+  E.auto = false
+  const stop = sendChunks(stream, 100000, 2000, 2)
+  await waitUntil('output to be dropped', 3000, () => term.flow.state === 'dropping')
+  stop()
+  await sleep(50)
+  const shown = E.log.filter((e) => e.startsWith('<')).length
+  const before = formats
+  await term.refresh() // asked for by the consumer meanwhile: read, but not handed on
+  assert.strictEqual(formats, before + 1)
+  assert.strictEqual(E.log.filter((e) => e.startsWith('<')).length, shown, 'no paint goes to an emulator that is behind')
+  assert.strictEqual(term.lastPaint.reason, 'verify')
+  E.auto = true
+  E.answer()
+  await waitUntil('the repaint', 3000, () => term.flow.state === 'flowing')
+  await sleep(50)
+  const last = E.log.slice(E.log.lastIndexOf('{flowing}')).join('')
+  assert.ok(new RegExp(`^\\{flowing\\}<refresh>\\x1bcPRIMARY${formats - 1}\\x1b\\[\\?\\d+\\$p$`).test(last), JSON.stringify(last))
+  link.close()
+  srv.close()
+})
+
+test('flow: output is handed on in bursts with a pause between them, not as one block', async () => {
+  let stream
+  const { srv } = await mockRex((c) => {
+    stream = c
+    c.send(2, EMPTY_SNAPSHOT)
+  })
+  const link = await connect({ socketPath: srv.sock })
+  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: true, flow: { every: 1e9, high: 1e9, burst: 20000, burstMs: 30 } })
+  const E = emulator(term)
+  const times = []
+  term.on('data', (b) => times.push([Date.now(), b.length]))
+  await sleep(100)
+  times.length = 0
+  // 400 KB written by the server at once: 100 messages in one piece.
+  const frames = []
+  for (let n = 0; n < 100; n++) frames.push(frame(2, Buffer.from(`<${String(n).padStart(6, '0')}>`.padEnd(4000, '.'))))
+  const t0 = Date.now()
+  stream.socket.write(Buffer.concat(frames))
+  await waitUntil('all of it', 5000, () => chunkNumbers(E.text).length === 100)
+  const took = Date.now() - t0
+  assert.ok(inOrder(chunkNumbers(E.text), 100), 'every chunk arrived once, in order')
+  // No stretch of 25 ms brought more than one burst and what one socket read adds to it.
+  let most = 0
+  for (let i = 0; i < times.length; i++) {
+    let sum = 0
+    for (let k = i; k < times.length && times[k][0] - times[i][0] < 25; k++) sum += times[k][1]
+    most = Math.max(most, sum)
+  }
+  assert.ok(most <= 20000 + 65536, `the most within 25 ms: ${most} bytes`)
+  assert.ok(took >= 120, `400 KB in bursts of at least 20 KB, 30 ms apart, took ${took} ms`)
+  assert.deepStrictEqual([term.flow.holds, term.flow.drops, term.paused], [0, 0, false])
+  // Output slower than that is not paused at all.
+  await sleep(100) // past the pause after the last burst
+  let paused = false
+  const watch = setInterval(() => (paused = paused || term.paused), 1)
+  sendChunks(stream, 60, 2000, 10) // 6 KB in 30 ms
+  await waitUntil('the slow output', 5000, () => chunkNumbers(E.text).length === 160)
+  clearInterval(watch)
+  assert.strictEqual(paused, false)
+  link.close()
+  srv.close()
+})
+
+test('paint: output that arrives during a paint is held up to a limit, then the stream waits for the paint', async () => {
+  let stream
+  let slow = 0
+  const { srv } = await mockRex(
+    (c) => {
+      stream = c
+      c.send(2, EMPTY_SNAPSHOT)
+    },
+    {
+      onRequest: (msg, reply) => {
+        if (msg.method !== 'block.method' || msg.payload.method !== 'format' || !slow) return false
+        setTimeout(() => reply({ content: 'SCREEN', total: 6, eof: true }), slow)
+        return true
+      },
+    },
+  )
+  const link = await connect({ socketPath: srv.sock })
+  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false })
+  let text = ''
+  const reasons = []
+  term.on('snapshot', (i) => reasons.push(i.reason))
+  term.on('data', (b) => (text += b.toString('latin1')))
+  await sleep(100)
+  // 1. A screen that takes 400 ms to read while 6 MB arrive: the stream is paused once 1 MiB is held.
+  slow = 400
+  const painted = term.refresh()
+  sendChunks(stream, 100, 60000, 1)
+  await waitUntil('the stream to wait for the paint', 2000, () => term.paused)
+  await sleep(100)
+  assert.ok(term._heldBytes > 1048576 && term._heldBytes <= 1048576 + 3 * 65536, `held: ${term._heldBytes}`)
+  await painted
+  assert.strictEqual(term.paused, false)
+  await waitUntil('all of it', 5000, () => chunkNumbers(text).length === 100)
+  assert.ok(inOrder(chunkNumbers(text), 100), 'every chunk arrived once, in order')
+  assert.ok(text.indexOf('\x1bcSCREEN', 10) < text.indexOf('<000000>'), 'after the paint')
+  // 2. A screen that does not come for long: the stream is read again after a second, whatever the paint does.
+  slow = 1
+  await sleep(400) // past the repaint that follows replayed output
+  text = ''
+  slow = 1800
+  const late = term.refresh()
+  sendChunks(stream, 40, 60000, 1)
+  await waitUntil('the stream to wait for the paint', 2000, () => term.paused)
+  const t0 = Date.now()
+  await waitUntil('the stream to be read again', 3000, () => !term.paused)
+  assert.ok(Date.now() - t0 >= 800 && Date.now() - t0 < 1500, `read again after ${Date.now() - t0} ms`)
+  await waitUntil('the output to be held', 3000, () => term._heldBytes === 40 * 60000)
+  assert.strictEqual(chunkNumbers(text).length, 0, 'still held for the paint')
+  await late
+  assert.ok(inOrder(chunkNumbers(text), 40))
+  link.close()
+  srv.close()
+})
+
+/**
+ * `format` and `blob_read` as the server does them for a result of `content`: a first reply of at
+ * most `part` bytes, then parts read from any byte offset. A part never ends inside a character;
+ * one that begins inside a character has U+FFFD for each byte of the character it cut into.
+ */
+function screenServer(content, part) {
+  const bytes = Buffer.from(content, 'utf8')
+  const slice = (from) => {
+    let end = Math.min(bytes.length, from + part)
+    while (end < bytes.length && end > from && (bytes[end] & 0xc0) === 0x80) end--
+    return { text: bytes.subarray(from, end).toString('utf8'), eof: end >= bytes.length }
+  }
+  return (msg, reply) => {
+    if (msg.method !== 'block.method') return false
+    const args = msg.payload.args
+    if (msg.payload.method === 'format') {
+      const first = slice(0)
+      reply(first.eof ? { content: first.text, total: bytes.length, eof: true } : { content: first.text, id: 7, total: bytes.length })
+      return true
+    }
+    if (msg.payload.method === 'blob_read') {
+      const p = slice(Math.min(args.offset, bytes.length))
+      reply({ id: 7, data: p.text, total: bytes.length, eof: p.eof })
+      return true
+    }
+    return false
+  }
+}
+
+test('paint helpers: the head, the last lines, and a hyperlink that is open at the cut', () => {
+  const head = '\x1b[?2004h\x1b[3g\x1b[9G\x1bH\x1b[17G\x1bH\x1b[H'
+  assert.strictEqual(paintHeadEnd(head + 'one\r\ntwo'), head.length)
+  assert.strictEqual(paintHeadEnd('\x1b[?1049h\x1b[H\x1b[0m\x1b[1mTOP\r\n\x1b[5;16H'), 11)
+  assert.strictEqual(paintHeadEnd('\x1b[H'), 3)
+  assert.strictEqual(paintHeadEnd('SCREEN'), -1, 'no head')
+  assert.strictEqual(paintHeadEnd('text first\x1b[H'), -1, 'text before the cursor is homed: not the layout this relies on')
+  assert.strictEqual(paintHeadEnd('\x1b[?7l\r\n\x1b[H'), -1)
+  assert.strictEqual(paintHeadEnd('\x1b]7;file://h/p\x1b\\\x1b(0\x1b[H'), 22, 'any escape sequence may be in the head')
+  const text = 'a\r\nb\r\n\r\nc'
+  assert.deepStrictEqual([1, 2, 3, 4, 5].map((n) => lastLinesStart(text, n)), [8, 6, 3, -1, -1], 'the line break before the first line kept has to be there')
+  assert.strictEqual(lastLinesStart(text, 2, 6), -1, 'and not before `from`')
+  assert.strictEqual(lastLinesStart(text, 2, 5), -1)
+  assert.strictEqual(lastLinesStart(text, 2, 4), 6)
+  assert.strictEqual(lastLinesStart('\r\nx', 1), 2)
+  assert.strictEqual(lastLinesStart('\r\nx', 2), -1)
+  assert.strictEqual(lastLinesStart('', 1), -1)
+  const link = '\x1b]8;;https://example.invalid/a;b\x1b\\'
+  const wrapped = `x ${link}LLLL\r\nLLLL\x1b]8;;\x1b\\ y\r\nz`
+  assert.strictEqual(openLinkAt(wrapped, wrapped.indexOf('\r\n') + 2), link, 'a link that wraps is still open on the next line')
+  assert.strictEqual(openLinkAt(wrapped, wrapped.lastIndexOf('\r\n') + 2), '', 'closed again')
+  assert.strictEqual(openLinkAt(wrapped, 2), '')
+  assert.strictEqual(openLinkAt(wrapped, 10), '', 'inside the sequence itself')
+  assert.strictEqual(openLinkAt('\x1b]8;id=7;http://x\x07', 0), '')
+  const idLink = '\x1b]8;id=7;http://x\x1b\\'
+  assert.strictEqual(openLinkAt(idLink + 'L\r\nL', idLink.length + 3), idLink, 'parameters are kept')
+  const lines = Array.from({ length: 10 }, (_, i) => `line ${i}`)
+  const state = '\x1b[4;7H\x1b[0m'
+  const content = head + lines.join('\r\n') + state
+  assert.strictEqual(limitPaint(content, 3), head + lines.slice(-3).join('\r\n') + state)
+  assert.strictEqual(limitPaint(content, 9), head + lines.slice(-9).join('\r\n') + state)
+  assert.strictEqual(limitPaint(content, 10), content, 'all ten lines are wanted')
+  assert.strictEqual(limitPaint(content, 500), content)
+  assert.strictEqual(limitPaint('SCREEN', 1), 'SCREEN', 'content without the known head is left whole')
+  assert.strictEqual(limitPaint(head + wrapped, 2), head + link + 'LLLL\x1b]8;;\x1b\\ y\r\nz', 'the link is opened again for the line it continues on')
+})
+
+test('paint: with historyLines only the head and the end of a large screen are fetched', async () => {
+  const head = '\x1b[?1h\x1b[?2004h\x1b[3g\x1b[9G\x1bH\x1b[H'
+  const state = '\x1b[3;20r\x1b[24;9H\x1b[0m\x1b[1m'
+  const make = (count, pad) => Array.from({ length: count }, (_, i) => `${pad}${String(i).padStart(5, '0')} \x1b[0m\x1b[1m漢字かな\x1b[0m 😀 ${'x'.repeat(i % 40)}`)
+  // 24 rows are known; a paint keeps historyLines + max(2 x 24, 200) lines.
+  const kept = (lines, history) => '\x1bc' + head + lines.slice(-(history + 200)).join('\r\n') + state
+  let nudged = 0
+  for (const [count, history, part, pad] of [[3000, 10, 100000, ''], [3000, 10, 100000, 'a'], [3000, 10, 100000, 'ab'], [3000, 300, 9000, ''], [3000, 300, 9000, 'a'], [3000, 300, 9000, 'ab'], [3000, 300, 9000, 'abc'], [150, 10, 100000, ''], [900, 600, 3000, '']]) {
+    const lines = make(count, pad)
+    const content = head + lines.join('\r\n') + state
+    const { srv, state: server } = await mockRex((c, nonce) => c.send(2, Buffer.concat([EMPTY_SNAPSHOT, Buffer.from(`\x1b_rex1;${nonce};{"type":"resize","cols":80,"rows":24}\x1b\\`, 'latin1')])), { onRequest: screenServer(content, part) })
+    const link = await connect({ socketPath: srv.sock })
+    const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false, historyLines: history })
+    let paint = null
+    term.on('data', (b) => (paint = paint === null ? b.toString('utf8') : paint))
+    await waitUntil('the paint', 3000, () => paint !== null)
+    const total = Buffer.byteLength(content)
+    const reads = server.requests.filter((r) => r.payload.method === 'blob_read').map((r) => r.payload.args.offset)
+    const name = `${count} lines, history ${history}, parts of ${part}, pad "${pad}"`
+    assert.strictEqual(paint, kept(lines, history), `${name}: the paint is the head, the last ${history + 200} lines and the state after them`)
+    assert.deepStrictEqual(term.lastPaint, { reason: 'open', bytes: Buffer.byteLength(paint) })
+    if (count === 150) {
+      assert.deepStrictEqual(reads, [], `${name}: a screen that fits one reply is cut down here`)
+    } else if (count === 900) {
+      // most of this one is wanted: it is read in order, from where the first reply ended, and cut down here
+      assert.ok(reads[0] > 2900 && reads[0] <= 3000 && reads.every((o, k) => k === 0 || o > reads[k - 1]) && reads.length > 10, `${name}: ${reads.slice(0, 4)}`)
+    } else {
+      const fetched = reads.reduce((sum, offset) => sum + Math.min(part, total - offset), 0)
+      assert.ok(reads.length >= 1 && reads[0] > total / 2 && fetched < total / 2, `${name}: ${reads.length} parts from offset ${reads[0]} of ${total}`)
+      // A part that does not reach the end must not begin inside a character: the read starts again a byte later.
+      for (let k = 1; k < reads.length; k++) if (reads[k] === reads[k - 1] + 1) nudged++
+    }
+    link.close()
+    srv.close()
+  }
+  assert.ok(nudged >= 1, 'at least one of the multi-part reads began inside a character and was started again')
+  // Without historyLines everything is fetched, as before.
+  const lines = make(2000, '')
+  const content = head + lines.join('\r\n') + state
+  const { srv, state: server } = await mockRex((c) => c.send(2, EMPTY_SNAPSHOT), { onRequest: screenServer(content, 20000) })
+  const link = await connect({ socketPath: srv.sock })
+  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false })
+  let paint = null
+  term.on('data', (b) => (paint = paint === null ? b.toString('utf8') : paint))
+  await waitUntil('the paint', 3000, () => paint !== null)
+  assert.strictEqual(paint, '\x1bc' + content)
+  // Set later, it applies to the next paint.
+  term.historyLines = 0
+  paint = null
+  await term.refresh()
+  assert.strictEqual(paint, '\x1bc' + head + lines.slice(-200).join('\r\n') + state)
+  assert.ok(server.requests.filter((r) => r.payload.method === 'blob_read').length < 12)
+  link.close()
+  srv.close()
 })
 
 ;(async () => {

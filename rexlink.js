@@ -7,6 +7,7 @@
  *   await link.watchSession(sessionId)
  *   const term = await link.openTerminal({ sessionId, blockId, cols, rows, own: true })
  *   term.on('data', buf => emulator.write(buf))
+ *   emulator.onData(text => term.write(text))
  *
  * Wire details are in PROTOCOL-NOTES.md, verified against API revision 31.
  * Nothing here throws from an event handler: failures arrive as rejected
@@ -83,6 +84,32 @@ const VERIFY_QUIET_MS = 150 // repaint once the stream has been quiet this long.
 const VERIFY_WINDOW_MS = 3000 // ...but only this soon after the paint it corrects
 const VERIFY_ROUNDS = 3
 const SCREEN_REPAINT_MIN_MS = 1000 // between repaints caused by leaving the alternate screen
+const HELD_MAX_BYTES = 1024 * 1024 // output that arrives during a paint is held; past this much the stream is not read...
+const HELD_PAUSE_MS = 1000 // ...for this long at most: a screen that is slow to come must not hold the program
+const HOME = '\x1b[H' // ends the head of `format`'s vt content
+const LINE_BREAK = '\r\n' // separates its lines
+const PAINT_HEAD = /^(?:\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\x1b[\x20-\x2f]*[\x30-\x7e]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))*$/ // escape sequences and nothing else
+const PAINT_MIN_SCREEN_LINES = 200 // lines kept for the screen itself when the terminal's height is unknown or small
+
+// Flow control toward the consumer's emulator, see OutputFlow. The reasons for the numbers are in PROTOCOL-NOTES.md, section 11.
+const FLOW_HIGH_BYTES = 4 * 1024 * 1024 // stop reading the stream while more than this is unacknowledged...
+const FLOW_LOW_BYTES = 1024 * 1024 // ...and read again below this
+const FLOW_MARK_BYTES = 256 * 1024 // ask for an acknowledgement about this often
+const FLOW_BURST_BYTES = 384 * 1024 // hand the emulator no more than this...
+const FLOW_BURST_MS = 6 // ...in a time this long, so that it gets pieces it can answer between, not one block
+const FLOW_GAP_MS = 250 // a held stream is let go when no acknowledgement has come for this long...
+const FLOW_STALL_MS = 1000 // ...or when it has been held this long, whatever came
+const FLOW_STEADY = 3 // times in a row the emulator has to catch up without a pause before the stream is held again
+const FLOW_REDRAW_MIN_MS = 250 // output is dropped for at least this long before the screen is painted again
+const FLOW_PROBE_MS = 1000 // while output is dropped, ask again this often
+const FLOW_MARK_BASE = 2000000 // the acknowledgement queries ask about DEC private modes from this number on...
+const FLOW_MARK_COUNT = 1000000 // ...this many of them, in turn: numbers no terminal defines and no program asks about
+const FLOW_MAX_MARKS = 512
+const FLOW_REPLY = /\x1b\[\?(\d{7});\d\$y/g
+const PAUSE_CONSUMER = 1 // why a terminal's stream is not being read: pause() was called,
+const PAUSE_FLOW = 2 // the emulator is behind (OutputFlow),
+const PAUSE_BURST = 4 // it has been handed enough for the moment,
+const PAUSE_PAINT = 8 // or too much output arrived during a paint
 
 function makeError(message, code, extra) {
   const err = new Error(message)
@@ -145,6 +172,7 @@ class WebSocketClient extends EventEmitter {
     this._keepalive = null
     this._pongTimer = null
     this._lastInbound = 0
+    this._paused = false
     this._key = crypto.randomBytes(16).toString('base64')
 
     this._openTimer = setTimeout(() => {
@@ -394,7 +422,7 @@ class WebSocketClient extends EventEmitter {
     this.stopKeepalive()
     if (this.readyState !== 'open') return
     this._keepalive = setInterval(() => {
-      if (this.readyState !== 'open' || this._pongTimer) return
+      if (this.readyState !== 'open' || this._pongTimer || this._paused) return
       const sentAt = monotonicMs()
       const due = Date.now() + graceMs
       if (!this.ping()) return
@@ -406,7 +434,7 @@ class WebSocketClient extends EventEmitter {
         // After a shorter stall the answer may be waiting unread: let the
         // socket be read once more before deciding.
         setImmediate(() => {
-          if (this.readyState !== 'open' || this._lastInbound >= sentAt) return
+          if (this.readyState !== 'open' || this._lastInbound >= sentAt || this._paused) return
           this._fail(makeError(`the Rex server stopped answering (nothing arrived within ${graceMs} ms of a keepalive ping)`, 'REX_UNRESPONSIVE'))
         })
       }, graceMs)
@@ -422,6 +450,26 @@ class WebSocketClient extends EventEmitter {
     this._pongTimer = null
   }
 
+  /**
+   * Stop reading the socket until resume(): what the server sends backs up on its side. The
+   * keepalive's verdict is suspended meanwhile, because nothing can arrive on a socket that is
+   * not read, and silence then says nothing about the server. The server's own pings go
+   * unanswered too, so this is for pauses of seconds, not minutes.
+   */
+  pause() {
+    if (this._paused || this.readyState !== 'open') return
+    this._paused = true
+    clearTimeout(this._pongTimer)
+    this._pongTimer = null
+    this._socket.pause()
+  }
+
+  resume() {
+    if (!this._paused) return
+    this._paused = false
+    if (this._socket && !this._socket.destroyed) this._socket.resume()
+  }
+
   /** Start the close handshake. 'close' follows once the server answers, or after a short wait. */
   close(code, reason) {
     if (this.readyState === 'closed' || this.readyState === 'closing') return
@@ -430,6 +478,7 @@ class WebSocketClient extends EventEmitter {
       return
     }
     this.readyState = 'closing'
+    this.resume() // the server's answer to the close has to be read
     const text = Buffer.from(reason || '', 'utf8').subarray(0, 123)
     const payload = Buffer.allocUnsafe(2 + text.length)
     payload.writeUInt16BE(code || 1000, 0)
@@ -692,12 +741,36 @@ class VtTracker {
     this.alt = !!alt
     this._state = VT_GROUND
     this._utf8 = 0 // continuation bytes an unfinished UTF-8 character still needs
+    this._text = -1 // in the piece fed last: where its last run of plain text begins, -1 if it has none
     this._drop()
   }
 
   /** The bytes of the sequence or character left unfinished by the output so far. */
   pending() {
     return this._partsLen ? Buffer.concat(this._parts, this._partsLen) : EMPTY
+  }
+
+  /**
+   * Where in `buf`, the piece fed last, bytes of our own can be put without changing what the
+   * emulator makes of the rest: the last such offset, or -1 if the piece has none.
+   *
+   * Between sequences and characters is not enough. xterm.js remembers the character it drew
+   * last, for a combining character or `CSI n b` (repeat) that may follow, and forgets it at any
+   * control character or escape sequence. So the place is just after a control character or a
+   * whole escape sequence (nothing is remembered there), or just before an ASCII character
+   * (which depends on nothing before it), in the piece's last run of plain text.
+   */
+  safePoint(buf) {
+    const from = this._text
+    if (from < 0) return -1
+    // That run ends at the next ESC, or with the piece, less a character the piece cuts in two.
+    const esc = buf.indexOf(0x1b, from)
+    const to = esc < 0 ? buf.length - this._partsLen : esc
+    for (let i = to - 1; i >= from; i--) {
+      if (buf[i] < 0x20) return i + 1
+      if (buf[i] < 0x7f) return i
+    }
+    return from > 0 ? from : -1 // after a sequence that ended in this piece; what came before the piece is not known here
   }
 
   _drop() {
@@ -739,6 +812,7 @@ class VtTracker {
     const n = buf.length
     let i = 0
     let start = 0 // where the unfinished sequence begins in buf; what came before is in _parts
+    this._text = this._state === VT_GROUND ? 0 : -1
     if (this._utf8 > 0) {
       while (i < n && this._utf8 > 0 && (buf[i] & 0xc0) === 0x80) {
         i++
@@ -782,6 +856,7 @@ class VtTracker {
         if (c === 0x07) this._end()
       }
       // VT_STRING runs until ESC, CAN or SUB.
+      if (this._state === VT_GROUND) this._text = i
     }
     if (this._state !== VT_GROUND) return this._keep(buf.subarray(start))
     // In plain text: a UTF-8 character cut off by the end of the buffer.
@@ -882,6 +957,430 @@ function isCursorReport(params) {
 }
 
 // ---------------------------------------------------------------------------
+// The painted screen, cut down to its newest lines
+// ---------------------------------------------------------------------------
+
+/**
+ * `format`'s vt content has three parts (PROTOCOL-NOTES.md, section 5): a head of escape
+ * sequences that sets modes and tab stops and ends by homing the cursor; then every line of
+ * scrollback and screen, oldest first, separated by CR LF and each closing its own styles; then,
+ * straight after the last line, the rest of the state (scrolling region, cursor, style...).
+ * Returns the offset just past the head, or -1 if `content` does not begin that way.
+ */
+function paintHeadEnd(content) {
+  const home = content.indexOf(HOME)
+  if (home < 0 || !PAINT_HEAD.test(content.slice(0, home))) return -1
+  return home + HOME.length
+}
+
+/**
+ * Where the last `lines` lines of `text` begin: just past the line break before them. -1 if
+ * `text` has fewer line breaks than that from offset `from` on, so that the line they would
+ * begin with is not known to be whole.
+ */
+function lastLinesStart(text, lines, from) {
+  const floor = from || 0
+  let at = text.length
+  for (let n = 0; n < lines; n++) {
+    if (at <= floor) return -1
+    at = text.lastIndexOf(LINE_BREAK, at - 1)
+    if (at < floor) return -1
+  }
+  return at + LINE_BREAK.length
+}
+
+/**
+ * The hyperlink in effect at text[at], as the sequence that opens it again, or ''. A style never
+ * crosses a line break in `format`'s content, but a hyperlink does: a link that wraps is opened
+ * on one line and closed on the next. Only what `text` holds before `at` can be looked at.
+ */
+function openLinkAt(text, at) {
+  const start = at > 0 ? text.lastIndexOf('\x1b]8;', at - 1) : -1
+  if (start < 0) return ''
+  const end = text.indexOf('\x1b\\', start)
+  if (end < 0 || end + 2 > at) return ''
+  const body = text.slice(start + 4, end) // params ; URI
+  return body.slice(body.indexOf(';') + 1) ? text.slice(start, end + 2) : ''
+}
+
+/** `content` (all of `format`'s vt content) without the lines before its last `lines`. */
+function limitPaint(content, lines) {
+  const head = paintHeadEnd(content)
+  const start = head < 0 ? -1 : lastLinesStart(content, lines, head)
+  if (start < 0) return content
+  return content.slice(0, head) + openLinkAt(content, start) + content.slice(start)
+}
+
+// ---------------------------------------------------------------------------
+// Flow control toward the consumer's emulator
+// ---------------------------------------------------------------------------
+
+/**
+ * Keeps a terminal's stream from running ahead of an emulator that gives no back-pressure of
+ * its own, as VS Code's does for an extension's terminal: whatever is written to it queues up
+ * inside, the screen falls behind, and past 50 million characters it throws output away.
+ *
+ * Acknowledgement. About every `every` bytes a query is added to 'data': DECRQM for a private
+ * mode that does not exist, `CSI ? n $ p`. It draws nothing and moves nothing, and it is put
+ * where it changes nothing either (VtTracker.safePoint), inside a piece of output if need be;
+ * output that has no such place for megabytes (one long escape string, an image) goes without.
+ * The emulator answers `CSI ? n ; 0 $ y` when it has processed everything before the query, and
+ * the consumer hands that answer to write() like all input, where it is taken out here. The
+ * number tells these queries from a program's own and says which one was answered; an answer
+ * acknowledges the queries before it as well.
+ *
+ * Holding. While more than `high` bytes are unacknowledged the stream is not read, so the Rex
+ * server holds the program (after buffering 6-7 MiB of its own). Reading resumes below `low`,
+ * or when every query has been answered. What is read is handed on in bursts of `burst` bytes
+ * with `burstMs` between them: VS Code joins what it is given within 5 ms into one piece, its
+ * emulator works through a piece without a break, and answers (and takes typing) only between
+ * pieces.
+ *
+ * Two things are never taken for a backlog. A paint, however large: it has to go out whole, and
+ * only what follows it is counted. And output while no query is open: the emulator has then
+ * answered everything it was asked, and what is unacknowledged is only what no query could be
+ * put into. While the emulator works through either it cannot answer, so a stream held meanwhile is
+ * let go by the length of the hold only, not by the silence.
+ *
+ * Not keeping up. A program runs whatever its viewers do, so it is never held for long. A
+ * hidden or minimised window draws in bursts with pauses between them. When a held stream gets
+ * no acknowledgement for `gapMs`, or has been held for `stallMs`, holding stops: the stream is
+ * read again and its output is dropped instead of handed on, after `notice` has been written
+ * once. When the emulator has acknowledged what it was given, the screen is painted again from
+ * the server's copy (refresh()), and output is handed on from that paint. From then on a new
+ * backlog is dropped at once, without holding first, until the emulator has caught up
+ * FLOW_STEADY times in a row with its acknowledgements coming steadily. The same goes, always,
+ * for a consumer that only views the terminal (`hold` false): flow control never holds another
+ * client's terminal, not even between bursts. (Apart from flow control, any stream is left
+ * unread for up to a second when much output arrives during a paint: RexTerminal._pauseForPaint.)
+ *
+ * Nothing is held, paced or dropped before the first acknowledgement: with an emulator that
+ * does not answer, output passes as it would without flow control. What has passed by then is
+ * a backlog like any other once the first answer comes. A consumer that knows its emulator
+ * answers (it did on an earlier stream) says so with `proven`.
+ */
+class OutputFlow {
+  constructor(term, opts) {
+    const num = (value, fallback) => (Number.isFinite(value) && value > 0 ? value : fallback)
+    this.term = term
+    this.high = num(opts.high, FLOW_HIGH_BYTES)
+    this.low = Math.min(num(opts.low, FLOW_LOW_BYTES), this.high)
+    this.every = num(opts.every, FLOW_MARK_BYTES)
+    this.burst = num(opts.burst, FLOW_BURST_BYTES)
+    this.burstMs = num(opts.burstMs, FLOW_BURST_MS)
+    this.gapMs = num(opts.gapMs, FLOW_GAP_MS)
+    this.stallMs = num(opts.stallMs, FLOW_STALL_MS)
+    this.redrawMs = opts.redrawMs >= 0 ? opts.redrawMs : FLOW_REDRAW_MIN_MS
+    this.probeMs = num(opts.probeMs, FLOW_PROBE_MS)
+    this.hold = opts.hold === undefined ? true : opts.hold // a boolean, or a function asked each time
+    this.notice = opts.notice ? Buffer.from(String(opts.notice), 'utf8') : null
+    this.state = 'flowing' // flowing | holding | dropping
+    this.written = 0 // bytes handed to the emulator so far...
+    this.acked = 0 // ...and how many of them it has acknowledged
+    this.marks = [] // queries not answered yet, oldest first: [mode number, `written` just after the query]
+    this.sinceMark = 0
+    this.nextMark = 0
+    this.wantMark = false // a query is due as soon as the output has a place for one
+    this.proven = !!opts.proven // the emulator has answered at least once
+    this.floor = 0 // `written` after the last paint, or the last output that had no place for a query: only what follows is a backlog
+    this.slow = false // it did not keep up, and has not shown since that it does
+    this.steady = 0 // catch-ups in a row during which its acknowledgements came without a pause
+    this.burstStart = 0 // when the burst being handed over began, and how much it holds so far
+    this.burstBytes = 0
+    this.holdStart = 0
+    this.lastAck = 0 // when the last acknowledgement came, or the wait for one began
+    this.longestGap = 0 // the longest wait for an acknowledgement since dropping began
+    this.dropAt = 0 // `written` when dropping began: acknowledged that far, the emulator has caught up
+    this.dropStart = 0
+    this.repainting = false
+    this.holdTimer = null
+    this.burstTimer = null
+    this.probeTimer = null
+    this.redrawTimer = null
+    this.stats = { peak: 0, marks: 0, acks: 0, holds: 0, stalls: 0, drops: 0, droppedBytes: 0, repaints: 0 }
+  }
+
+  /** Hand bytes to the emulator. False once the terminal is closed (a 'data' listener may close it). */
+  _emit(bytes) {
+    const term = this.term
+    if (term.closed) return false
+    this.written += bytes.length
+    this.sinceMark += bytes.length
+    if (this.written - this.acked > this.stats.peak) this.stats.peak = this.written - this.acked
+    safeEmit(term, 'data', bytes)
+    return !term.closed
+  }
+
+  /** Ask the emulator to acknowledge everything written so far. */
+  _mark() {
+    const n = FLOW_MARK_BASE + this.nextMark
+    this.nextMark = (this.nextMark + 1) % FLOW_MARK_COUNT
+    const query = Buffer.from(`\x1b[?${n}$p`, 'latin1')
+    // An answer acknowledges the queries before it too, so the oldest can go when nothing answers.
+    if (this.marks.length >= FLOW_MAX_MARKS) this.marks.shift()
+    this.marks.push([n, this.written + query.length])
+    this.stats.marks++
+    const open = this._emit(query)
+    this.sinceMark = 0
+    this.wantMark = false
+    return open
+  }
+
+  /** Program output, in stream order; the terminal's tracker has seen it already. */
+  output(bytes) {
+    if (this.state === 'dropping') {
+      this.stats.droppedBytes += bytes.length
+      return
+    }
+    // A query that is due goes into the piece, at the last place where it changes nothing. A piece without such a place leaves it to the next.
+    const at = this.wantMark || this.sinceMark + bytes.length >= this.every ? this.term._tracker.safePoint(bytes) : -1
+    if (at > 0 || (at === 0 && this.sinceMark > 0)) {
+      if ((at > 0 && !this._emit(bytes.subarray(0, at))) || !this._mark()) return
+      if (at < bytes.length && !this._emit(bytes.subarray(at))) return
+    } else if (!this._emit(bytes)) return
+    if (this._backlog() > this.high) this._pressure()
+    else this._pace(bytes.length)
+  }
+
+  /** What the emulator has been given and has not acknowledged, less what is no backlog (see `floor`). */
+  _backlog() {
+    return this.written - Math.max(this.acked, this.floor)
+  }
+
+  /**
+   * After `burst` bytes within `burstMs`, read no more until that time is up. Not for a consumer that may not
+   * hold the program at all, and not for an emulator that has not answered yet: it may never do so.
+   */
+  _pace(length) {
+    if (this.burstTimer || !this.proven || !this._mayHold()) return
+    const now = monotonicMs()
+    if (now - this.burstStart >= this.burstMs) {
+      this.burstStart = now
+      this.burstBytes = 0
+    }
+    this.burstBytes += length
+    if (this.burstBytes < this.burst) return
+    this.term._pause(PAUSE_BURST)
+    this.burstTimer = setTimeout(() => {
+      this.burstTimer = null
+      this.term._unpause(PAUSE_BURST)
+    }, Math.max(1, Math.ceil(this.burstStart + this.burstMs - now)))
+    if (this.burstTimer.unref) this.burstTimer.unref()
+  }
+
+  /**
+   * A paint is ready. False if it must not go out: the emulator is still working through what it
+   * was given, and is painted once it has caught up. A paint that comes after that ends the dropping.
+   */
+  beforePaint() {
+    if (this.state !== 'dropping') return true
+    if (this.acked < this.dropAt) return false
+    this._clearTimers()
+    this.state = 'flowing'
+    this.repainting = false
+    this.stats.repaints++
+    safeEmit(this.term, 'flow', { state: 'flowing' })
+    return !this.term.closed
+  }
+
+  /**
+   * The painted screen. It ends between sequences, so it is always followed by a query. A paint is no
+   * backlog, however large: it cannot be handed over in part, and holding or dropping on its account
+   * would only bring another paint as large. What counts from here on is what follows it.
+   */
+  paint(bytes) {
+    if (!this._emit(bytes) || !this._mark()) return
+    this.floor = this.written
+  }
+
+  _mayHold() {
+    try {
+      return typeof this.hold === 'function' ? !!this.hold() : !!this.hold
+    } catch (_) {
+      return true
+    }
+  }
+
+  /** The backlog is over `high`. */
+  _pressure() {
+    if (!this.proven || this.state !== 'flowing') return
+    if (!this.marks.length) {
+      // Every query has been answered: what is unacknowledged is output that had no place for one (a
+      // long escape string, say). That says nothing about the emulator, and like a paint it is no
+      // backlog: counting starts again here, and a query is asked as soon as there is a place.
+      this.floor = this.written
+      this.wantMark = true
+      return
+    }
+    if (this.slow) return this._drop('slow')
+    if (!this._mayHold()) return this._drop('viewer')
+    this.state = 'holding'
+    this.stats.holds++
+    this.holdStart = this.lastAck = monotonicMs()
+    this.term._pause(PAUSE_FLOW)
+    this._armHold()
+  }
+
+  /**
+   * How long a held stream goes without an acknowledgement before it is let go. None can come while the
+   * emulator works through a paint (or output that had no place for a query): then only the length of
+   * the hold counts.
+   */
+  _gap() {
+    return this.acked < this.floor ? this.stallMs : this.gapMs
+  }
+
+  /** While held: wake when an acknowledgement is overdue, or the hold has lasted as long as one may. */
+  _armHold() {
+    clearTimeout(this.holdTimer)
+    const now = monotonicMs()
+    const wait = Math.max(1, Math.min(this.lastAck + this._gap(), this.holdStart + this.stallMs) - now)
+    const due = now + wait
+    this.holdTimer = setTimeout(() => {
+      this.holdTimer = null
+      if (this.state !== 'holding' || this.term.closed) return
+      // A timer that fires late means this process was busy, which says nothing about the
+      // emulator; and its answer may be waiting to be read. Let input be handled once, then judge.
+      if (monotonicMs() - due > this.gapMs / 4) return this._armHoldAfter(this.gapMs / 4)
+      setImmediate(() => {
+        if (this.state !== 'holding' || this.term.closed) return
+        const t = monotonicMs()
+        if (t - this.lastAck >= this._gap() || t - this.holdStart >= this.stallMs) this._stalled()
+        else this._armHold()
+      })
+    }, wait)
+    if (this.holdTimer.unref) this.holdTimer.unref()
+  }
+
+  _armHoldAfter(ms) {
+    this.holdTimer = setTimeout(() => {
+      this.holdTimer = null
+      if (this.state === 'holding' && !this.term.closed) this._armHold()
+    }, ms)
+    if (this.holdTimer.unref) this.holdTimer.unref()
+  }
+
+  _stalled() {
+    this.slow = true
+    this.steady = 0
+    this.stats.stalls++
+    this.term._unpause(PAUSE_FLOW)
+    this._drop('stalled')
+  }
+
+  /** Stop handing output on until the emulator has caught up and has been painted again. */
+  _drop(why) {
+    this.state = 'dropping'
+    this.stats.drops++
+    this.repainting = false
+    this.dropStart = this.lastAck = monotonicMs()
+    this.longestGap = 0
+    this.dropAt = Infinity // known once the query below has been written
+    // Both may land inside an escape sequence the output stopped in. That does not matter: an ESC
+    // ends any sequence, so the query is still read, and a repaint follows.
+    if (this.notice && !this._emit(this.notice)) return
+    if (!this._mark()) return
+    this.dropAt = this.written
+    this.probeTimer = setInterval(() => this._probe(), this.probeMs)
+    if (this.probeTimer.unref) this.probeTimer.unref()
+    safeEmit(this.term, 'flow', { state: 'dropping', why })
+    if (this.acked >= this.dropAt && this.state === 'dropping') this._repaint() // answered while it was being written
+  }
+
+  /** While dropping: ask again in case an answer went missing, and try again a repaint that failed. */
+  _probe() {
+    if (this.state !== 'dropping' || this.term.closed) return this._clearTimers()
+    if (this.acked < this.dropAt) this._mark()
+    else this._repaint()
+  }
+
+  /** The emulator has caught up: paint its screen again from the server's copy. */
+  _repaint() {
+    if (this.repainting || this.redrawTimer || this.state !== 'dropping' || this.term.closed) return
+    const wait = this.dropStart + this.redrawMs - monotonicMs()
+    if (wait > 0) {
+      this.redrawTimer = setTimeout(() => {
+        this.redrawTimer = null
+        this._repaint()
+      }, wait)
+      if (this.redrawTimer.unref) this.redrawTimer.unref()
+      return
+    }
+    this.repainting = true
+    const again = () => {
+      this.repainting = false // if that paint did not go out, the next probe asks for another
+    }
+    this.term.refresh().then(again, again)
+  }
+
+  /**
+   * Input from the emulator: the answers to our queries are taken out and acted on, the rest is
+   * returned. Only answers to queries that are still open are taken.
+   */
+  input(text) {
+    if (!this.marks.length || text.indexOf('$y') < 0) return text
+    let newest = -1
+    const rest = text.replace(FLOW_REPLY, (whole, digits) => {
+      const n = Number(digits)
+      const i = this.marks.findIndex((m) => m[0] === n)
+      if (i < 0) return whole
+      if (i > newest) newest = i
+      return ''
+    })
+    if (newest >= 0) this._acknowledged(newest)
+    return rest
+  }
+
+  _acknowledged(index) {
+    const now = monotonicMs()
+    const caughtUpBefore = this.acked >= this.dropAt
+    const first = !this.proven
+    this.acked = this.marks[index][1]
+    this.marks.splice(0, index + 1)
+    this.stats.acks++
+    this.proven = true
+    if (this.state === 'holding') {
+      this.lastAck = now
+      // Held on only while a query is open. With none there is nothing to wait for: what is left is output that had no place for one.
+      if (this.marks.length && this.written - this.acked >= this.low) return this._armHold()
+      clearTimeout(this.holdTimer)
+      this.holdTimer = null
+      this.state = 'flowing'
+      this.term._unpause(PAUSE_FLOW)
+    } else if (this.state === 'dropping' && !caughtUpBefore) {
+      if (now - this.lastAck > this.longestGap) this.longestGap = now - this.lastAck
+      this.lastAck = now
+      if (this.acked < this.dropAt) return
+      // Caught up. An emulator whose answers came one after the other, FLOW_STEADY times in a row, keeps up again.
+      this.steady = this.longestGap < this.gapMs / 2 ? this.steady + 1 : 0
+      if (this.steady >= FLOW_STEADY) this.slow = false
+      this._repaint()
+    } else if (first && this._backlog() > this.high) {
+      this._pressure() // what passed before the emulator was known to answer is a backlog like any other
+    }
+  }
+
+  _clearTimers() {
+    clearTimeout(this.holdTimer)
+    clearInterval(this.probeTimer)
+    clearTimeout(this.redrawTimer)
+    this.holdTimer = this.probeTimer = this.redrawTimer = null
+  }
+
+  stop() {
+    this._clearTimers()
+    clearTimeout(this.burstTimer)
+    this.burstTimer = null
+    this.marks = []
+  }
+
+  /** For logs and tests. */
+  report() {
+    return { state: this.state, proven: this.proven, slow: this.slow, written: this.written, unacked: this.written - this.acked, open: this.marks.length, high: this.high, low: this.low, every: this.every, ...this.stats }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Terminal
 // ---------------------------------------------------------------------------
 
@@ -902,6 +1401,14 @@ function isCursorReport(params) {
  * 'close' ({reason, code?, wsReason?, exitCode?, error?}); reason is 'disposed',
  * 'block_closed', 'stream_ended', 'server_closed', 'connection_lost' (also when
  * the stream stops answering pings), 'link_closed' or 'error'.
+ *
+ * `historyLines` (also an openTerminal option; may be set at any time) limits a paint to the
+ * screen and that many lines of scrollback, for an emulator that keeps no more. Unset: all of it.
+ *
+ * With flow control (openTerminal's `flow`, or setFlow()) 'data' also carries queries that the
+ * emulator answers through write(), and 'flow' ({state: 'dropping', why} | {state: 'flowing'})
+ * says when output is being dropped for an emulator that is not keeping up, and when its
+ * screen has been painted again. See OutputFlow. `flow` reports how it stands.
  */
 class RexTerminal extends EventEmitter {
   constructor(link, opts) {
@@ -917,6 +1424,8 @@ class RexTerminal extends EventEmitter {
     this.exit = null // {exit_code} once the program exited
     this.size = null // last `resize` message from the stream
     this.theme = null // last `theme` message from the stream
+    this.historyLines = opts.historyLines // scrollback lines a paint may carry; undefined for all
+    this.lastPaint = null // {reason, bytes} of the last paint that went out
     this.nonce = null
     this.streamBytes = 0
     this.snapshotBytes = 0
@@ -932,6 +1441,11 @@ class RexTerminal extends EventEmitter {
     this._primaryMissing = false // the last paint showed the alternate screen only
     this._skipOutput = false
     this._held = []
+    this._heldBytes = 0
+    this._heldPaused = false // the stream was paused once for this paint already
+    this._heldTimer = null
+    this._paused = 0 // PAUSE_* bits: why the stream is not being read
+    this._flow = opts.flow ? new OutputFlow(this, opts.flow === true ? {} : opts.flow) : null
     this._painting = null
     this._verifyTimer = null
     this._verifyUntil = 0
@@ -947,6 +1461,7 @@ class RexTerminal extends EventEmitter {
     this._resizePending = null
     this._resizing = false
     this._resizeDone = null
+    this._disposed = false // closed by dispose(): the consumer is done with this terminal
   }
 
   _blockCall(method, args, opts) {
@@ -1128,6 +1643,8 @@ class RexTerminal extends EventEmitter {
     if (this._phase !== 'live') {
       // A paint is in flight: hold output until the painted screen has gone out.
       this._held.push(bytes)
+      this._heldBytes += bytes.length
+      if (this._heldBytes > HELD_MAX_BYTES && !this._heldPaused) this._pauseForPaint()
       return
     }
     this._emitOutput(bytes)
@@ -1138,7 +1655,72 @@ class RexTerminal extends EventEmitter {
 
   _emitOutput(bytes) {
     this._tracker.feed(bytes)
-    safeEmit(this, 'data', bytes)
+    if (this._flow) this._flow.output(bytes)
+    else safeEmit(this, 'data', bytes)
+  }
+
+  /**
+   * Enough output is held for the paint in flight: stop reading until it is out, so that the
+   * server holds the program instead of this process holding its output. Once per paint, and
+   * not for long: after HELD_PAUSE_MS the stream is read again whatever the paint is doing.
+   */
+  _pauseForPaint() {
+    this._heldPaused = true
+    this._pause(PAUSE_PAINT)
+    this._heldTimer = setTimeout(() => {
+      this._heldTimer = null
+      this._unpause(PAUSE_PAINT)
+    }, HELD_PAUSE_MS)
+    if (this._heldTimer.unref) this._heldTimer.unref()
+  }
+
+  _pause(why) {
+    if (this.closed) return
+    const was = this._paused
+    this._paused |= why
+    if (!was && this._ws) this._ws.pause()
+  }
+
+  _unpause(why) {
+    if (!(this._paused & why)) return
+    this._paused &= ~why
+    if (!this._paused && this._ws) this._ws.resume()
+  }
+
+  /**
+   * Stop reading the stream until resume(). The Rex server then keeps what the program prints
+   * (6-7 MiB of it) and after that holds the program: nothing is lost and the stream stays open.
+   * Rex's own messages wait too. The stream's keepalive is suspended meanwhile.
+   */
+  pause() {
+    this._pause(PAUSE_CONSUMER)
+  }
+
+  resume() {
+    this._unpause(PAUSE_CONSUMER)
+  }
+
+  /** Is the stream not being read: because of pause(), or by rexlink itself for a moment? */
+  get paused() {
+    return this._paused !== 0
+  }
+
+  /**
+   * Turn on flow control toward the consumer's emulator, as openTerminal's `flow` does. To be
+   * called before the terminal's first event, that is straight after openTerminal() returns.
+   * opts: high, low, every, burst (bytes), burstMs, gapMs, stallMs, hold (false or a function
+   * returning false: never hold the program, only drop), notice (text written once when output
+   * starts being dropped), proven (true: this emulator is known to answer the queries, so output
+   * is held or dropped from the start instead of from its first answer on. Only for an emulator
+   * that has answered before: one that does not would be shown nothing after its first backlog).
+   */
+  setFlow(opts) {
+    if (!this._flow && !this.closed) this._flow = new OutputFlow(this, opts || {})
+  }
+
+  /** How flow control stands ({state, unacked, peak, holds, stalls, drops, ...}); null without it. */
+  get flow() {
+    return this._flow ? this._flow.report() : null
   }
 
   _onRexMessage(msg) {
@@ -1149,19 +1731,94 @@ class RexTerminal extends EventEmitter {
     safeEmit(this, 'message', msg)
   }
 
-  /** The terminal's screen, scrollback and modes as escape sequences. */
+  /**
+   * The terminal's screen, scrollback and modes as escape sequences. With `historyLines` set,
+   * no more scrollback than that: `format` cannot be asked for less than everything, but what
+   * does not fit its first reply is fetched in parts, and then only the end is fetched.
+   */
   async _readScreen() {
     const first = await this._blockCall('format', FORMAT_ARGS)
     let content = typeof first.content === 'string' ? first.content : ''
-    if (first.id !== undefined && first.eof !== true) {
+    const more = first.id !== undefined && first.eof !== true
+    const keep = this._linesToKeep()
+    if (more && keep > 0) {
+      const cut = await this._readEndOfScreen(first, content, keep)
+      if (cut !== null) return cut
+    }
+    if (more) {
+      let offset = Buffer.byteLength(content, 'utf8')
       for (;;) {
-        const part = await this._blockCall('blob_read', { id: first.id, offset: Buffer.byteLength(content, 'utf8'), max_bytes: FORMAT_MAX_BYTES })
+        const part = await this._blockCall('blob_read', { id: first.id, offset, max_bytes: FORMAT_MAX_BYTES })
         const data = typeof part.data === 'string' ? part.data : ''
         content += data
         if (part.eof !== false || data.length === 0) break
+        offset += Buffer.byteLength(data, 'utf8')
       }
     }
-    return content
+    return keep > 0 ? limitPaint(content, keep) : content
+  }
+
+  /**
+   * How many lines a paint keeps, counted from the end: the scrollback asked for and the screen.
+   * The screen is allowed twice the height this client knows of, and PAINT_MIN_SCREEN_LINES at
+   * least, because the terminal may be taller by now (another client sizes it) and a paint with
+   * fewer lines than the screen has would draw them in the wrong rows. 0 means all of it.
+   */
+  _linesToKeep() {
+    const history = Number(this.historyLines)
+    if (this.historyLines === undefined || this.historyLines === null || !(history >= 0) || history === Infinity) return 0
+    const rows = Math.max((this.size && this.size.rows) || 0, this.rows || 0)
+    return Math.floor(history) + Math.max(rows * 2, PAINT_MIN_SCREEN_LINES)
+  }
+
+  /**
+   * A paint made of the head of `format`'s content (it is in the first reply) and the last
+   * `keep` lines with the state after them, read from near the end of the result. Resolves null
+   * when that cannot be done or would not save anything; the caller then reads the whole result.
+   */
+  async _readEndOfScreen(first, head, keep) {
+    const total = first.total
+    const headEnd = paintHeadEnd(head)
+    const headBytes = Buffer.byteLength(head, 'utf8')
+    if (headEnd < 0 || !(total > headBytes)) return null
+    // How long lines are in the first reply says how far from the end `keep` lines begin.
+    let breaks = 0
+    for (let i = head.indexOf(LINE_BREAK, headEnd); i >= 0; i = head.indexOf(LINE_BREAK, i + 2)) breaks++
+    let want = Math.ceil(keep * (breaks > 0 ? headBytes / breaks : 256) * 1.5) + 4096
+    for (;;) {
+      if (want >= total - headBytes) return null
+      const tail = await this._readEnd(first.id, total, want)
+      if (tail === null) return null
+      const start = lastLinesStart(tail, keep)
+      if (start >= 0) return head.slice(0, headEnd) + openLinkAt(tail, start) + tail.slice(start)
+      want *= 4 // longer lines there than at the start
+    }
+  }
+
+  /**
+   * The last `want` bytes or so of a `format` result, as text that may begin anywhere in a line.
+   * Resolves null if it cannot be read reliably.
+   */
+  async _readEnd(id, total, want) {
+    // blob_read cuts at the byte it is asked for and gives U+FFFD for each byte of a character
+    // it cut into. For a part that reaches the end that is harmless (the first, partial line is
+    // not used). For one that does not, the bytes it stands for are then not known, nor where
+    // the next part begins: start a byte later instead, which gets past any one character.
+    for (let nudge = 0; nudge < 4; nudge++) {
+      let offset = total - want + nudge
+      let text = ''
+      for (;;) {
+        const part = await this._blockCall('blob_read', { id, offset, max_bytes: FORMAT_MAX_BYTES })
+        const data = typeof part.data === 'string' ? part.data : ''
+        if (part.total !== total) return null
+        if (part.eof !== false) return text + data
+        if (data.length === 0) return null
+        if (text === '' && data.charCodeAt(0) === 0xfffd) break
+        text += data
+        offset += Buffer.byteLength(data, 'utf8')
+      }
+    }
+    return null
   }
 
   /**
@@ -1201,6 +1858,11 @@ class RexTerminal extends EventEmitter {
     if (this.closed) return
     const held = this._held
     this._held = []
+    this._heldBytes = 0
+    this._heldPaused = false
+    clearTimeout(this._heldTimer)
+    this._heldTimer = null
+    this._unpause(PAUSE_PAINT)
     if (failure) {
       if (why === 'open') safeEmit(this, 'snapshot', { reason: why, bytes: 0, failed: true })
       if (this.closed) return
@@ -1212,9 +1874,16 @@ class RexTerminal extends EventEmitter {
       // The reset also throws away the emulator's half-read escape sequence,
       // if the output so far ended inside one.
       const unfinished = this._tracker.pending()
-      safeEmit(this, 'snapshot', { reason: why, bytes: paint.length, cols: this.size && this.size.cols, rows: this.size && this.size.rows })
-      if (this.closed) return
-      safeEmit(this, 'data', paint)
+      const flow = this._flow
+      // Not while output is being dropped for an emulator that is behind: it is painted when it has caught up.
+      if (!flow || flow.beforePaint()) {
+        if (this.closed) return
+        this.lastPaint = { reason: why, bytes: paint.length }
+        safeEmit(this, 'snapshot', { reason: why, bytes: paint.length, cols: this.size && this.size.cols, rows: this.size && this.size.rows })
+        if (this.closed) return
+        if (flow) flow.paint(paint)
+        else safeEmit(this, 'data', paint)
+      }
       if (this.closed) return
       this._tracker.reset(ALT_SCREEN_ON.test(content))
       this._primaryMissing = this._tracker.alt
@@ -1245,6 +1914,7 @@ class RexTerminal extends EventEmitter {
     this._verifyTimer = setTimeout(() => {
       this._verifyTimer = null
       if (this.closed || this._phase !== 'live') return
+      if (this._paused) return this._armVerify() // not read is not the same as quiet
       this._verifyRounds--
       this._paint('verify')
     }, VERIFY_QUIET_MS)
@@ -1283,12 +1953,14 @@ class RexTerminal extends EventEmitter {
    * the server's message limit.
    *
    * The emulator's replies to terminal queries are dropped (see replyLength);
-   * text inside a bracketed paste is never touched. To send bytes exactly as
+   * text inside a bracketed paste is never touched. With flow control, the
+   * emulator's acknowledgements arrive here too and are taken out first. To send bytes exactly as
    * given, call link.blockCall(sessionId, blockId, 'write', {data}).
    */
   write(data) {
     if (this.closed) return
     let text = typeof data === 'string' ? data : this._decoder.write(Buffer.isBuffer(data) ? data : Buffer.from(data))
+    if (text && this._flow) text = this._flow.input(text)
     if (text) text = this._withoutReplies(text)
     if (!text) return
     this._writeQueue += text
@@ -1409,7 +2081,19 @@ class RexTerminal extends EventEmitter {
   /** Become the block's owner (again), so this client's size applies. */
   async takeOwnership() {
     if (this.closed) return
-    await this.link.call('session.own_block', { session_id: this.sessionId, block_ids: [this.blockId], mode: 'take' })
+    const link = this.link
+    await link.call('session.own_block', { session_id: this.sessionId, block_ids: [this.blockId], mode: 'take' })
+    if (this.closed) {
+      // Closed while the take was on its way. dispose() gave nothing up, because the block was not
+      // this terminal's yet; it is now, with nothing left to show it. Give it up, unless a terminal
+      // opened on the block since then means to own it. (A stream that merely dropped keeps the
+      // block, like any other: see _close.)
+      const next = link._streams.get(this._key)
+      if (this._disposed && !link.closed && !(next && next.own)) {
+        link._holdStream(this._key, link.call('session.disown_block', { session_id: this.sessionId, block_ids: [this.blockId] }, { timeoutMs: CLEANUP_TIMEOUT_MS }).catch(() => {}))
+      }
+      return
+    }
     this.own = true
     if (this.cols) await this._blockCall('resize', { columns: this.cols, rows: this.rows })
   }
@@ -1431,12 +2115,18 @@ class RexTerminal extends EventEmitter {
   _close(info, wsCode) {
     if (this.closed) return
     this.closed = true
+    this._disposed = info.reason === 'disposed'
     clearTimeout(this._verifyTimer)
     clearTimeout(this._screenTimer)
+    clearTimeout(this._heldTimer)
     this._verifyTimer = null
     this._screenTimer = null
+    this._heldTimer = null
+    if (this._flow) this._flow.stop()
+    this._paused = 0 // the socket itself is read again when it is closed, see WebSocketClient.close
     this._writeQueue = ''
     this._held = []
+    this._heldBytes = 0
     this._prestart = null
     this._pendingClose = null
     this._snapshotResolve()
@@ -1652,6 +2342,11 @@ class RexLink extends EventEmitter {
    *
    * The terminal's events start after this returns: attach listeners before
    * the next await.
+   *
+   * historyLines: the most scrollback a paint carries (the emulator's own limit); all of it when
+   * left out. flow: true or {high, low, every, stallMs, hold, notice} turns on flow control
+   * toward the emulator, which then has to be given to write() whatever the emulator sends
+   * back; see OutputFlow.
    */
   async openTerminal(opts) {
     if (!opts || !opts.sessionId || !opts.blockId) throw makeError('openTerminal needs sessionId and blockId', 'REX_BAD_ARGS')
@@ -1782,7 +2477,12 @@ module.exports = {
   RexApcParser,
   SnapshotScanner,
   VtTracker,
+  OutputFlow,
   replyLength,
   isUserInput,
   snapshotEnd,
+  paintHeadEnd,
+  lastLinesStart,
+  openLinkAt,
+  limitPaint,
 }
