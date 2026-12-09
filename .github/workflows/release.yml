@@ -7,9 +7,9 @@ name: Release
 # GitHub release to the registries. That is for a release made before a registry was set up, and
 # for one whose upload failed. A registry that already has the version leaves it as it is.
 #
-# Neither registry needs a stored token. Each one trusts this repository and this workflow file
-# (Trusted Publishing), which the owner of the publisher sets up once on the registry's own site.
-# The one exception is the very first version of an extension on Open VSX; see that job.
+# Neither registry needs a stored token, and the repository holds no secret for them. Each one
+# trusts this repository and this workflow file (Trusted Publishing), which the owner of the
+# publisher sets up once on the registry's own site.
 on:
   push:
     tags: ["v*"]
@@ -149,10 +149,7 @@ jobs:
           (cd dist && shasum -a 256 -c "rex-tabs-$version.vsix.sha256")
           echo "VSIX=dist/rex-tabs-$version.vsix" >> "$GITHUB_ENV"
       - name: Publish to Open VSX
-        # Open VSX trusts this workflow only for an extension that already has a version there, so
-        # an extension's very first version needs an access token, stored as the secret OVSX_PAT.
-        # A stored token is used whenever there is one. Once the extension is registered for
-        # Trusted Publishing on open-vsx.org, delete the secret and the token.
-        env:
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        # A version Open VSX already has is left alone, so the job can be run again. (Open VSX
+        # registers a trusted workflow only for an extension that already has a version there:
+        # the first version of this one went up with an access token, which is gone.)
         run: npx ovsx publish "$VSIX" --trusted-publishing --skip-duplicate
