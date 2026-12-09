@@ -6,9 +6,9 @@
  *
  *   phase 1, 2: the workspace …/rexlink-test-host, opened twice. VS Code keeps a test window's
  *               storage in memory, so phase 2 starts without the workspaceState of phase 1 (see
- *               run.js). Between the two, who owns the session's terminals is reported.
+ *               run.js). Between the two, who owns the session's panes is reported.
  *   phase 3:    the workspace …/rexlink-test-samename, after a session of that name was made whose
- *               only terminal is in another directory.
+ *               only pane is in another directory.
  *
  * VSCODE_BIN overrides the editor binary (default: the macOS app).
  * REX_TABS_TEST_KEEP=<directory> keeps each phase's log, and what the extension logged, there.
@@ -17,8 +17,8 @@
  * make it react: bells, progress reports and notifications are handed to the extension directly,
  * and "rex open" is aimed at the test window. Two variables, passed on to run.js, add the checks
  * that can (see run.js):
- *   REX_TABS_TEST_LIVE_EVENTS=1   a real bell, progress report and OSC 9 notification in a terminal
- *   REX_TABS_TEST_OWNER_ROUTE=1   "rex open" without -C, which Rex sends to the terminal's owner
+ *   REX_TABS_TEST_LIVE_EVENTS=1   a real bell, progress report and OSC 9 notification in a pane
+ *   REX_TABS_TEST_OWNER_ROUTE=1   "rex open" without -C, which Rex sends to the pane's owner
  *
  * REX_TABS_TEST_TAG=<word> puts the word into the names of the scratch folders, and so of the sessions
  * ("rexlink-test-<word>-host", "rexlink-test-<word>-samename"): two checkouts can then run this test
@@ -118,7 +118,7 @@ async function scratchSessions() {
 }
 
 /**
- * Between phase 1 and phase 2 no window is open, so nobody should own the session's terminals any
+ * Between phase 1 and phase 2 no window is open, so nobody should own the session's panes any
  * more. Reported only; nothing is changed.
  */
 async function reportOwners() {
@@ -126,36 +126,36 @@ async function reportOwners() {
   const link = await connectOutside()
   try {
     await link.watchSession(handoff.sessionId)
-    for (const blockId of handoff.blocks) {
-      const size = () => link.blockCall(handoff.sessionId, blockId, 'size')
+    for (const paneId of handoff.panes) {
+      const size = () => link.paneCall(handoff.sessionId, paneId, 'size')
       const free = await waitFor(5000, async () => ((await size()).owner == null ? true : null))
       const s = await size()
-      console.log(`between phases: ${short(blockId)} is ${s.columns}x${s.rows}, ${free ? 'owned by nobody now that the window is closed' : `STILL OWNED by ${short(s.owner)} five seconds after the window closed`}`)
+      console.log(`between phases: ${short(paneId)} is ${s.columns}x${s.rows}, ${free ? 'owned by nobody now that the window is closed' : `STILL OWNED by ${short(s.owner)} five seconds after the window closed`}`)
     }
   } finally {
     link.close()
   }
 }
 
-/** For phase 3: a session labelled like that phase's folder, whose only terminal is in another directory. */
+/** For phase 3: a session labelled like that phase's folder, whose only pane is in another directory. */
 async function makeSameNameSession() {
   const label = path.basename(WORKSPACE_SAMENAME)
   const link = await connectOutside()
   try {
     const res = await link.call('session.create', { label, initial_windows: [{ layout: { block: { flavor: core.SHELL_FLAVOR, options: { cwd: ELSEWHERE } } } }] })
     const sessionId = res.session_id
-    const blockId = res.initial_windows[0].block_ids[0]
+    const paneId = res.initial_windows[0].block_ids[0]
     await link.watchSession(sessionId)
     const want = fs.realpathSync(ELSEWHERE)
     const proc = await waitFor(15000, async () => {
-      const p = await link.blockCall(sessionId, blockId, 'process')
+      const p = await link.paneCall(sessionId, paneId, 'process')
       return p.foreground && p.foreground.cwd && fs.realpathSync(p.foreground.cwd) === want ? p : null
     })
     if (!proc) throw new Error(`the shell of the "${label}" session did not start in ${want}`)
-    const size = await link.blockCall(sessionId, blockId, 'size')
+    const size = await link.paneCall(sessionId, paneId, 'size')
     const sessions = ((await link.call('session.list')).sessions || []).map((s) => s.session_id)
-    fs.writeFileSync(path.join(DIR, 'samename.json'), JSON.stringify({ sessionId, blockId, label, cwd: want, pid: proc.child.pid, size: { columns: size.columns, rows: size.rows, owner: size.owner == null ? null : size.owner }, sessions }))
-    console.log(`made the session "${label}" (${sessionId}) with its only terminal in ${want}`)
+    fs.writeFileSync(path.join(DIR, 'samename.json'), JSON.stringify({ sessionId, paneId, label, cwd: want, pid: proc.child.pid, size: { columns: size.columns, rows: size.rows, owner: size.owner == null ? null : size.owner }, sessions }))
+    console.log(`made the session "${label}" (${sessionId}) with its only pane in ${want}`)
   } finally {
     link.close()
   }

@@ -5,7 +5,7 @@
  *   const { connect } = require('./rexlink')
  *   const link = await connect({ socketPath, clientLabel })
  *   await link.watchSession(sessionId)
- *   const term = await link.openTerminal({ sessionId, blockId, cols, rows, own: true })
+ *   const term = await link.openTerminal({ sessionId, paneId, cols, rows, own: true })
  *   term.on('data', buf => emulator.write(buf))
  *   emulator.onData(text => term.write(text))
  *
@@ -34,7 +34,7 @@ const KEEPALIVE_MS = 30000 // ping this often...
 const KEEPALIVE_TIMEOUT_MS = 10000 // ...and give the connection up when nothing arrives this long after a ping
 const MIN_SERVER_MESSAGE_BYTES = 65536 // every server accepts requests of at least this size
 const WRITE_PIECE_BYTES = 256 * 1024 // typed input goes out in requests no larger than this
-const CLEANUP_TIMEOUT_MS = 3000 // for the calls that give a block back
+const CLEANUP_TIMEOUT_MS = 3000 // for the calls that give a pane back
 const REOPEN_DELAYS_MS = [5, 10, 20, 40, 80, 160, 320, 640] // waits between tries while the server still holds a stream just closed
 const EMPTY = Buffer.alloc(0)
 
@@ -44,7 +44,7 @@ const OP_REJECT = 0x82
 const REJECT_REASONS = {
   1: 'ticket unknown, expired, already used, or issued to someone else',
   2: 'this client already has a connection to that data source',
-  3: 'stream not available (the block may have closed)',
+  3: 'stream not available (the pane may have closed)',
   4: 'connection limit reached',
   5: 'malformed or late handshake',
   6: 'server failure',
@@ -89,7 +89,7 @@ const HELD_PAUSE_MS = 1000 // ...for this long at most: a screen that is slow to
 const HOME = '\x1b[H' // ends the head of `format`'s vt content
 const LINE_BREAK = '\r\n' // separates its lines
 const PAINT_HEAD = /^(?:\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\x1b[\x20-\x2f]*[\x30-\x7e]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))*$/ // escape sequences and nothing else
-const PAINT_MIN_SCREEN_LINES = 200 // lines kept for the screen itself when the terminal's height is unknown or small
+const PAINT_MIN_SCREEN_LINES = 200 // lines kept for the screen itself when the pane's height is unknown or small
 
 // Flow control toward the consumer's emulator, see OutputFlow. The reasons for the numbers are in PROTOCOL-NOTES.md, section 11.
 const FLOW_HIGH_BYTES = 4 * 1024 * 1024 // stop reading the stream while more than this is unacknowledged...
@@ -1050,8 +1050,8 @@ function limitPaint(content, lines) {
  * the server's copy (refresh()), and output is handed on from that paint. From then on a new
  * backlog is dropped at once, without holding first, until the emulator has caught up
  * FLOW_STEADY times in a row with its acknowledgements coming steadily. The same goes, always,
- * for a consumer that only views the terminal (`hold` false): flow control never holds another
- * client's terminal, not even between bursts. (Apart from flow control, any stream is left
+ * for a consumer that only views the pane (`hold` false): flow control never holds another
+ * client's pane, not even between bursts. (Apart from flow control, any stream is left
  * unread for up to a second when much output arrives during a paint: RexTerminal._pauseForPaint.)
  *
  * Nothing is held, paced or dropped before the first acknowledgement: with an emulator that
@@ -1388,7 +1388,7 @@ class OutputFlow {
 // ---------------------------------------------------------------------------
 
 /**
- * One terminal block's output stream plus its input path.
+ * One terminal pane's output stream plus its input path.
  * Events: 'data' (Buffer), 'message' (object), 'snapshot' (info), 'close' (info), 'error' (Error).
  *
  * No event fires before openTerminal() has returned the terminal, so listeners
@@ -1402,7 +1402,7 @@ class OutputFlow {
  * terminal was first painted on), 'refresh' (refresh() was called).
  *
  * 'close' ({reason, code?, wsReason?, exitCode?, error?}); reason is 'disposed',
- * 'block_closed', 'stream_ended', 'server_closed', 'connection_lost' (also when
+ * 'pane_closed', 'stream_ended', 'server_closed', 'connection_lost' (also when
  * the stream stops answering pings), 'link_closed' or 'error'.
  *
  * `historyLines` (also an openTerminal option; may be set at any time) limits a paint to the
@@ -1419,7 +1419,7 @@ class RexTerminal extends EventEmitter {
     const size = validSize(opts.cols, opts.rows)
     this.link = link
     this.sessionId = opts.sessionId
-    this.blockId = opts.blockId
+    this.paneId = opts.paneId
     this.own = !!opts.own
     this.cols = size ? size.cols : undefined
     this.rows = size ? size.rows : undefined
@@ -1432,7 +1432,7 @@ class RexTerminal extends EventEmitter {
     this.nonce = null
     this.streamBytes = 0
     this.snapshotBytes = 0
-    this._key = `${opts.sessionId} ${opts.blockId}`
+    this._key = `${opts.sessionId} ${opts.paneId}`
     this._ws = null
     this._phase = 'handshake' // handshake | opening | painting | live
     this._prestart = null // stream messages that arrived before openTerminal() returned
@@ -1467,34 +1467,34 @@ class RexTerminal extends EventEmitter {
     this._disposed = false // closed by dispose(): the consumer is done with this terminal
   }
 
-  _blockCall(method, args, opts) {
-    return this.link.call('block.method', { session_id: this.sessionId, block_id: this.blockId, method, args: args || {} }, opts)
+  _paneCall(method, args, opts) {
+    return this.link.call('block.method', { session_id: this.sessionId, block_id: this.paneId, method, args: args || {} }, opts)
   }
 
   async _open(timeoutMs) {
     const link = this.link
     await link.watchSession(this.sessionId)
-    // A stream this link just closed on the same block has to be gone, and its disown answered.
+    // A stream this link just closed on the same pane has to be gone, and its disown answered.
     const releasing = link._releasing.get(this._key)
     if (releasing) await releasing
     let before = null
     let took = false
     try {
       if (this.own) {
-        // Remembered so that a failed open can put the block back as it was.
-        before = await this._blockCall('size', {}, { timeoutMs: CLEANUP_TIMEOUT_MS }).catch(() => null)
-        await link.call('session.own_block', { session_id: this.sessionId, block_ids: [this.blockId], mode: 'take' })
+        // Remembered so that a failed open can put the pane back as it was.
+        before = await this._paneCall('size', {}, { timeoutMs: CLEANUP_TIMEOUT_MS }).catch(() => null)
+        await link.call('session.own_block', { session_id: this.sessionId, block_ids: [this.paneId], mode: 'take' })
         took = true
-        if (this.cols) await this._blockCall('resize', { columns: this.cols, rows: this.rows })
+        if (this.cols) await this._paneCall('resize', { columns: this.cols, rows: this.rows })
       } else if (this.cols) {
-        // A viewer's size: applied at once if nobody owns the terminal, otherwise only remembered.
+        // A viewer's size: applied at once if nobody owns the pane, otherwise only remembered.
         // Sent before the stream opens so that the stream's first size message already reflects it.
-        await this._blockCall('resize', { columns: this.cols, rows: this.rows }).catch(() => {})
+        await this._paneCall('resize', { columns: this.cols, rows: this.rows }).catch(() => {})
       }
       for (let attempt = 0; ; attempt++) {
         const res = await link.call('data.connect', {
           session_id: this.sessionId,
-          block_id: this.blockId,
+          block_id: this.paneId,
           data_ref_id: 'terminal',
           subprotocol: TERMINAL_SUBPROTOCOL,
         })
@@ -1517,7 +1517,7 @@ class RexTerminal extends EventEmitter {
     }
   }
 
-  /** After a failed open: put the size back and give the block up, as far as the server allows. */
+  /** After a failed open: put the size back and give the pane up, as far as the server allows. */
   async _undoOwn(before) {
     const link = this.link
     if (link.closed) return
@@ -1525,13 +1525,13 @@ class RexTerminal extends EventEmitter {
     try {
       const was = before && validSize(before.columns, before.rows)
       if (was && this.cols && (was.cols !== this.cols || was.rows !== this.rows)) {
-        await this._blockCall('resize', { columns: was.cols, rows: was.rows }, opts)
+        await this._paneCall('resize', { columns: was.cols, rows: was.rows }, opts)
       }
       if (!before || before.owner !== link.clientId) {
-        await link.call('session.disown_block', { session_id: this.sessionId, block_ids: [this.blockId] }, opts)
+        await link.call('session.disown_block', { session_id: this.sessionId, block_ids: [this.paneId] }, opts)
       }
     } catch (_) {
-      /* best effort: the block may be gone */
+      /* best effort: the pane may be gone */
     }
   }
 
@@ -1735,12 +1735,12 @@ class RexTerminal extends EventEmitter {
   }
 
   /**
-   * The terminal's screen, scrollback and modes as escape sequences. With `historyLines` set,
+   * The pane's screen, scrollback and modes as escape sequences. With `historyLines` set,
    * no more scrollback than that: `format` cannot be asked for less than everything, but what
    * does not fit its first reply is fetched in parts, and then only the end is fetched.
    */
   async _readScreen() {
-    const first = await this._blockCall('format', FORMAT_ARGS)
+    const first = await this._paneCall('format', FORMAT_ARGS)
     let content = typeof first.content === 'string' ? first.content : ''
     const more = first.id !== undefined && first.eof !== true
     const keep = this._linesToKeep()
@@ -1751,7 +1751,7 @@ class RexTerminal extends EventEmitter {
     if (more) {
       let offset = Buffer.byteLength(content, 'utf8')
       for (;;) {
-        const part = await this._blockCall('blob_read', { id: first.id, offset, max_bytes: FORMAT_MAX_BYTES })
+        const part = await this._paneCall('blob_read', { id: first.id, offset, max_bytes: FORMAT_MAX_BYTES })
         const data = typeof part.data === 'string' ? part.data : ''
         content += data
         if (part.eof !== false || data.length === 0) break
@@ -1764,7 +1764,7 @@ class RexTerminal extends EventEmitter {
   /**
    * How many lines a paint keeps, counted from the end: the scrollback asked for and the screen.
    * The screen is allowed twice the height this client knows of, and PAINT_MIN_SCREEN_LINES at
-   * least, because the terminal may be taller by now (another client sizes it) and a paint with
+   * least, because the pane may be taller by now (another client sizes it) and a paint with
    * fewer lines than the screen has would draw them in the wrong rows. 0 means all of it.
    */
   _linesToKeep() {
@@ -1811,7 +1811,7 @@ class RexTerminal extends EventEmitter {
       let offset = total - want + nudge
       let text = ''
       for (;;) {
-        const part = await this._blockCall('blob_read', { id, offset, max_bytes: FORMAT_MAX_BYTES })
+        const part = await this._paneCall('blob_read', { id, offset, max_bytes: FORMAT_MAX_BYTES })
         const data = typeof part.data === 'string' ? part.data : ''
         if (part.total !== total) return null
         if (part.eof !== false) return text + data
@@ -1869,7 +1869,7 @@ class RexTerminal extends EventEmitter {
     if (failure) {
       if (why === 'open') safeEmit(this, 'snapshot', { reason: why, bytes: 0, failed: true })
       if (this.closed) return
-      safeEmit(this, 'error', makeError(`could not read the terminal's screen: ${failure.message}`, failure.code))
+      safeEmit(this, 'error', makeError(`could not read the pane's screen: ${failure.message}`, failure.code))
     } else {
       const paint = Buffer.allocUnsafe(RESET.length + Buffer.byteLength(content, 'utf8'))
       RESET.copy(paint)
@@ -1958,7 +1958,7 @@ class RexTerminal extends EventEmitter {
    * The emulator's replies to terminal queries are dropped (see replyLength);
    * text inside a bracketed paste is never touched. With flow control, the
    * emulator's acknowledgements arrive here too and are taken out first. To send bytes exactly as
-   * given, call link.blockCall(sessionId, blockId, 'write', {data}).
+   * given, call link.paneCall(sessionId, paneId, 'write', {data}).
    */
   write(data) {
     if (this.closed) return
@@ -2013,7 +2013,7 @@ class RexTerminal extends EventEmitter {
   /** Cut the next piece off the write queue: as much as fits one request. */
   _nextWritePiece() {
     if (!this._writeOverhead) {
-      const envelope = { type: 'request', id: 'rl-9007199254740991', method: 'block.method', payload: { session_id: this.sessionId, block_id: this.blockId, method: 'write', args: { data: '' } } }
+      const envelope = { type: 'request', id: 'rl-9007199254740991', method: 'block.method', payload: { session_id: this.sessionId, block_id: this.paneId, method: 'write', args: { data: '' } } }
       this._writeOverhead = Buffer.byteLength(JSON.stringify(envelope))
     }
     const limit = Math.min(this.link.maxMessageBytes || MIN_SERVER_MESSAGE_BYTES, WRITE_PIECE_BYTES)
@@ -2037,7 +2037,7 @@ class RexTerminal extends EventEmitter {
     this._writing = true
     try {
       while (this._writeQueue && !this.closed) {
-        await this._blockCall('write', { data: this._nextWritePiece() })
+        await this._paneCall('write', { data: this._nextWritePiece() })
       }
     } catch (err) {
       const dropped = this._writeQueue.length
@@ -2051,7 +2051,7 @@ class RexTerminal extends EventEmitter {
   }
 
   /**
-   * Request a size. Applies at once if this client owns the block or nobody
+   * Request a size. Applies at once if this client owns the pane or nobody
    * does. Resolves when the last request was answered. A size that is not two
    * numbers of at least 1 is ignored: an unknown size is not a request for 1x1.
    */
@@ -2071,7 +2071,7 @@ class RexTerminal extends EventEmitter {
       while (this._resizePending && !this.closed) {
         const { cols, rows } = this._resizePending
         this._resizePending = null
-        await this._blockCall('resize', { columns: cols, rows })
+        await this._paneCall('resize', { columns: cols, rows })
       }
     } catch (err) {
       this._resizePending = null
@@ -2081,34 +2081,34 @@ class RexTerminal extends EventEmitter {
     }
   }
 
-  /** Become the block's owner (again), so this client's size applies. */
+  /** Become the pane's owner (again), so this client's size applies. */
   async takeOwnership() {
     if (this.closed) return
     const link = this.link
-    await link.call('session.own_block', { session_id: this.sessionId, block_ids: [this.blockId], mode: 'take' })
+    await link.call('session.own_block', { session_id: this.sessionId, block_ids: [this.paneId], mode: 'take' })
     if (this.closed) {
-      // Closed while the take was on its way. dispose() gave nothing up, because the block was not
+      // Closed while the take was on its way. dispose() gave nothing up, because the pane was not
       // this terminal's yet; it is now, with nothing left to show it. Give it up, unless a terminal
-      // opened on the block since then means to own it. (A stream that merely dropped keeps the
-      // block, like any other: see _close.)
+      // opened on the pane since then means to own it. (A stream that merely dropped keeps the
+      // pane, like any other: see _close.)
       const next = link._streams.get(this._key)
       if (this._disposed && !link.closed && !(next && next.own)) {
-        link._holdStream(this._key, link.call('session.disown_block', { session_id: this.sessionId, block_ids: [this.blockId] }, { timeoutMs: CLEANUP_TIMEOUT_MS }).catch(() => {}))
+        link._holdStream(this._key, link.call('session.disown_block', { session_id: this.sessionId, block_ids: [this.paneId] }, { timeoutMs: CLEANUP_TIMEOUT_MS }).catch(() => {}))
       }
       return
     }
     this.own = true
-    if (this.cols) await this._blockCall('resize', { columns: this.cols, rows: this.rows })
+    if (this.cols) await this._paneCall('resize', { columns: this.cols, rows: this.rows })
   }
 
-  /** Close only this stream. The block keeps running. */
+  /** Close only this stream. The pane keeps running. */
   dispose() {
     this._close({ reason: 'disposed' }, 1000)
   }
 
   _onWsClose(info) {
     let reason
-    if (info.code === 4000) reason = 'block_closed'
+    if (info.code === 4000) reason = 'pane_closed'
     else if (info.code === 1000) reason = 'stream_ended'
     else if (info.code === 1006) reason = 'connection_lost'
     else reason = 'server_closed'
@@ -2143,11 +2143,11 @@ class RexTerminal extends EventEmitter {
       releasing.push(new Promise((resolve) => ws.once('close', resolve)))
       ws.close(wsCode)
     }
-    // Give the block up only when the consumer is done with this terminal. Ownership does not depend
+    // Give the pane up only when the consumer is done with this terminal. Ownership does not depend
     // on the stream: one that merely dropped is opened again, and letting go in between would hand
-    // the terminal to the next client in line and take it back a moment later.
+    // the pane to the next client in line and take it back a moment later.
     if (this.own && !link.closed && info.reason === 'disposed') {
-      releasing.push(link.call('session.disown_block', { session_id: this.sessionId, block_ids: [this.blockId] }, { timeoutMs: CLEANUP_TIMEOUT_MS }).catch(() => {}))
+      releasing.push(link.call('session.disown_block', { session_id: this.sessionId, block_ids: [this.paneId] }, { timeoutMs: CLEANUP_TIMEOUT_MS }).catch(() => {}))
     }
     if (releasing.length) link._holdStream(this._key, Promise.all(releasing))
     const out = { reason: info.reason }
@@ -2166,7 +2166,7 @@ class RexTerminal extends EventEmitter {
 /**
  * Events:
  *   'event'  ({seq, type, payload}): every server event, as sent (the message's `payload`, plus its `seq`).
- *            Session events also carry sessionId and event ({type, payload}); block events also blockId, creator, name, data.
+ *            Session events also carry sessionId and event ({type, payload}); pane events also paneId, creator, name, data.
  *   'close'  (err | undefined): the control connection ended. err.code is REX_UNRESPONSIVE when the
  *            server kept the socket open but stopped answering.
  *   'error'  (Error): a listener threw.
@@ -2188,8 +2188,8 @@ class RexLink extends EventEmitter {
     this._pending = new Map()
     this._attached = new Map() // sessionId -> Promise of the attach result
     this._terminals = new Set()
-    this._streams = new Map() // block -> the terminal that is open or opening on it
-    this._releasing = new Map() // block -> Promise that settles when a closed terminal has let go of it
+    this._streams = new Map() // pane -> the terminal that is open or opening on it
+    this._releasing = new Map() // pane -> Promise that settles when a closed terminal has let go of it
   }
 
   _start() {
@@ -2231,7 +2231,7 @@ class RexLink extends EventEmitter {
         ev.event = inner.payload.event
         const be = ev.event && ev.event.type === 'block_event' ? ev.event.payload : null
         if (be && typeof be === 'object') {
-          ev.blockId = be.block_id
+          ev.paneId = be.block_id
           ev.creator = be.creator_name
           ev.name = be.name
           ev.data = be.payload
@@ -2293,15 +2293,15 @@ class RexLink extends EventEmitter {
     })
   }
 
-  /** Call a block's own method by its short name, such as 'size' or 'write'. */
-  blockCall(sessionId, blockId, method, args, opts) {
-    return this.call('block.method', { session_id: sessionId, block_id: blockId, method, args: args || {} }, opts)
+  /** Call a pane's own method by its short name, such as 'size' or 'write'. */
+  paneCall(sessionId, paneId, method, args, opts) {
+    return this.call('block.method', { session_id: sessionId, block_id: paneId, method, args: args || {} }, opts)
   }
 
   /**
    * Attach to a session (`session.attach`), once per connection. From then on
-   * every event of that session, block events included, arrives via 'event'.
-   * Attaching is also what allows data.connect and block ownership.
+   * every event of that session, pane events included, arrives via 'event'.
+   * Attaching is also what allows data.connect and pane ownership.
    * Resolves with the attach result: {client_id, view}.
    */
   watchSession(sessionId) {
@@ -2325,7 +2325,7 @@ class RexLink extends EventEmitter {
 
   /**
    * Receive events from every session without joining any (`session.attach_all`).
-   * scope 'session': session/window/block lifecycle and view changes, no block_event.
+   * scope 'session': session/tab/pane lifecycle and view changes, no block_event.
    * scope 'all': also block_event and client events.
    * Resolves with {sessions: [...]}.
    */
@@ -2334,12 +2334,12 @@ class RexLink extends EventEmitter {
   }
 
   /**
-   * Open one terminal block's stream. own:true takes block ownership and sizes
-   * the block to cols x rows; own:false only views it. If the open fails, the
-   * block's size and ownership are put back first.
+   * Open one terminal pane's stream. own:true takes pane ownership and sizes
+   * the pane to cols x rows; own:false only views it. If the open fails, the
+   * pane's size and ownership are put back first.
    *
-   * A link has at most one terminal per block (the server allows a client one
-   * stream per block): a second open while one is open or opening rejects with
+   * A link has at most one terminal per pane (the server allows a client one
+   * stream per pane): a second open while one is open or opening rejects with
    * REX_DATA_REJECTED, rejectReason 2, and changes nothing. Opening again right
    * after dispose() is fine; it waits for the old stream to be gone.
    *
@@ -2352,11 +2352,11 @@ class RexLink extends EventEmitter {
    * back; see OutputFlow.
    */
   async openTerminal(opts) {
-    if (!opts || !opts.sessionId || !opts.blockId) throw makeError('openTerminal needs sessionId and blockId', 'REX_BAD_ARGS')
+    if (!opts || !opts.sessionId || !opts.paneId) throw makeError('openTerminal needs sessionId and paneId', 'REX_BAD_ARGS')
     if (this.closed) throw makeError('the connection to the Rex server is closed', 'REX_CLOSED')
     const term = new RexTerminal(this, opts)
     if (this._streams.has(term._key)) {
-      throw makeError(`data stream rejected: ${REJECT_REASONS[2]} (this link already has a terminal on that block)`, 'REX_DATA_REJECTED', { rejectReason: 2 })
+      throw makeError(`data stream rejected: ${REJECT_REASONS[2]} (this link already has a terminal on that pane)`, 'REX_DATA_REJECTED', { rejectReason: 2 })
     }
     this._streams.set(term._key, term)
     try {

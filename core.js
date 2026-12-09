@@ -1,7 +1,7 @@
 'use strict'
 /**
  * Logic that needs neither VS Code nor a Rex server, so it can be unit-tested with plain Node:
- * where the server socket is, how a session view becomes a list of tabs, how labels are chosen,
+ * where the server socket is, how a session view becomes a list of panes, how labels are chosen,
  * and every decision about what this window does for a program or for another Rex client.
  */
 const path = require('path')
@@ -79,17 +79,17 @@ function panes(view) {
     const blocks = (w.layers || []).flatMap((l) => l.blocks || []).filter((b) => b && b.creator_name === TERMINAL_CREATOR)
     blocks.forEach((b, bi) => {
       out.push({
-        blockId: b.block_id,
-        windowId: w.window_id,
+        paneId: b.block_id,
+        tabId: w.window_id,
         tab: wi + 1,
         pane: bi + 1,
         paneCount: blocks.length,
-        windowLabel: w.label && !DEFAULT_WINDOW_LABEL.test(w.label) ? w.label : '',
-        blockLabel: b.label || '',
-        owner: b.owner || null, // the client that owns the terminal; null when nobody does
-        hostId: b.host_id || '', // the machine the terminal runs on; the server's own host_id for one that sees the server's files
-        focusedInWindow: b.block_id === w.focused_block_id,
-        inActiveWindow: w.window_id === view.active_window_id,
+        tabLabel: w.label && !DEFAULT_WINDOW_LABEL.test(w.label) ? w.label : '',
+        paneLabel: b.label || '',
+        owner: b.owner || null, // the client that owns the pane; null when nobody does
+        hostId: b.host_id || '', // the machine the pane runs on; the server's own host_id for one that sees the server's files
+        focusedInTab: b.block_id === w.focused_block_id,
+        inActiveTab: w.window_id === view.active_window_id,
       })
     })
   })
@@ -101,11 +101,209 @@ function paneNumber(p) {
   return p.paneCount > 1 ? `${p.tab}.${p.pane}` : String(p.tab)
 }
 
+/**
+ * Which of a tab's panes to show when the tab is asked for: the one this window showed last
+ * (`last` maps a tab's ID to that pane's ID, a Map or nothing), else the one Rex has focused in
+ * the tab, else its first. Rex's own focus is the weaker hint: this window never moves it.
+ */
+function paneOfTab(inTab, last) {
+  if (!inTab || !inTab.length) return null
+  const lastId = last && typeof last.get === 'function' ? last.get(inTab[0].tabId) : undefined
+  return inTab.find((p) => p.paneId === lastId) || inTab.find((p) => p.focusedInTab) || inTab[0]
+}
+
+/** The numbers of the tabs in `list`, in order. */
+function tabNumbers(list) {
+  return Array.from(new Set((list || []).map((p) => p.tab)))
+}
+
+/**
+ * The pane to show for the tab `step` tabs after the tab of `fromPaneId` (before it for a negative
+ * step), going round at either end. From a pane that is not in the list, or from none, a step
+ * forward starts at the first tab and a step back at the last.
+ */
+function stepTab(list, fromPaneId, step, last) {
+  const tabs = tabNumbers(list)
+  if (!tabs.length) return null
+  const from = list.find((p) => p.paneId === fromPaneId)
+  const n = tabs.length
+  const at = from ? (((tabs.indexOf(from.tab) + step) % n) + n) % n : step < 0 ? n - 1 : 0
+  return paneOfTab(list.filter((p) => p.tab === tabs[at]), last)
+}
+
+/**
+ * The pane `step` panes after `fromPaneId` within its own tab, going round at either end. null
+ * when that pane is not in the list: there is then no tab to stay in.
+ */
+function stepPane(list, fromPaneId, step) {
+  const from = (list || []).find((p) => p.paneId === fromPaneId)
+  if (!from) return null
+  const inTab = list.filter((p) => p.tab === from.tab)
+  const n = inTab.length
+  return inTab[(((inTab.indexOf(from) + step) % n) + n) % n]
+}
+
+/**
+ * The pane to show for Rex tab `number`. Tabs count from 1, as in the status bar, and -1 is the
+ * last tab, as in the Rex app's "Go to Tab". Which pane of a tab with several: see paneOfTab.
+ */
+function tabPane(list, number, last) {
+  const all = list || []
+  const tab = number === -1 ? Math.max(0, ...all.map((p) => p.tab)) : number
+  return paneOfTab(all.filter((p) => p.tab === tab), last)
+}
+
+const SPLIT_DIRECTIONS = ['right', 'down', 'left', 'up']
+
+/**
+ * The Rex app's own actions that this window performs too, under the app's names and titles, so
+ * that nothing is called one thing in Rex and another here. A key bound in init.lua with
+ * `rex.bind("ctrl+b>c", "client.tab.new")` is bound in VS Code to the command
+ * `rexTabs.client.tab.new`, and "Run Action" and what a configuration file action queues for the
+ * client take the same names. Each is a VS Code command. `needsArgs` marks one that does nothing
+ * without an argument, which only a key binding can give: it is left out of the Command Palette.
+ */
+const OWN_ACTIONS = [
+  { name: 'client.tab.new', title: 'New Tab' },
+  { name: 'client.tab.next', title: 'Show Next Tab' },
+  { name: 'client.tab.previous', title: 'Show Previous Tab' },
+  { name: 'client.tab.goto', title: 'Go to Tab' }, // {index}: counted from 1, -1 for the last; without one, the list
+  { name: 'pane.go_to', title: 'Go to Anything…' },
+  { name: 'pane.focus_next', title: 'Focus Next Pane' },
+  { name: 'pane.focus_previous', title: 'Focus Previous Pane' },
+  { name: 'pane.split', title: 'Split Pane', needsArgs: true }, // {direction}
+  { name: 'pane.split.right', title: 'Split Pane Right' },
+  { name: 'pane.split.down', title: 'Split Pane Down' },
+  { name: 'pane.split.left', title: 'Split Pane Left' },
+  { name: 'pane.split.up', title: 'Split Pane Up' },
+  { name: 'pane.split.auto', title: 'Split Pane Best Fit' }, // a split to the right here: a VS Code window has no pane shape to fit
+  { name: 'pane.close', title: 'Close Pane' },
+]
+
+/**
+ * What this window does for one of those names:
+ *   {does: 'newTab' | 'nextTab' | 'previousTab' | 'nextPane' | 'previousPane' | 'closePane'}
+ *   {does: 'goTo', paneId?}       the list to pick from, or the pane itself when its ID is given
+ *   {does: 'goToTab', number}     the Rex tab, counted from 1; -1 is the last
+ *   {does: 'split', direction}    'right', 'down', 'left' or 'up'
+ * and null for every other name, which is then an action of the server's or of nobody, and for
+ * one of these with an argument it cannot use. "Go to Tab" without a tab opens the list to pick from.
+ */
+function ownAction(name, args) {
+  const a = args && typeof args === 'object' ? args : {}
+  switch (name) {
+    case 'client.tab.new':
+      return { does: 'newTab' }
+    case 'client.tab.next':
+      return { does: 'nextTab' }
+    case 'client.tab.previous':
+      return { does: 'previousTab' }
+    case 'client.tab.goto':
+      if (args !== undefined && args !== null && (typeof args !== 'object' || Array.isArray(args))) return null // "3" or 3 in place of {index: 3}
+      if (a.index === undefined) return { does: 'goTo' }
+      return Number.isInteger(a.index) && (a.index >= 1 || a.index === -1) ? { does: 'goToTab', number: a.index } : null
+    case 'pane.go_to':
+      return typeof args === 'string' && args ? { does: 'goTo', paneId: args } : { does: 'goTo' } // the status bar passes the pane's ID
+    case 'pane.focus_next':
+      return { does: 'nextPane' }
+    case 'pane.focus_previous':
+      return { does: 'previousPane' }
+    case 'pane.close':
+      return { does: 'closePane' }
+    case 'pane.split':
+      return splitAction(a.direction)
+    default: {
+      const m = /^pane\.split\.([a-z]+)$/.exec(String(name))
+      return m ? splitAction(m[1]) : null
+    }
+  }
+}
+
+function splitAction(direction) {
+  if (direction === 'auto') return { does: 'split', direction: 'right' }
+  return SPLIT_DIRECTIONS.includes(direction) ? { does: 'split', direction } : null
+}
+
+/** How Rex is asked for a split in `direction`: side by side or one above the other, and on which side of the pane. */
+function splitRequest(direction) {
+  return {
+    direction: direction === 'left' || direction === 'right' ? 'horizontal' : 'vertical',
+    side: direction === 'left' || direction === 'up' ? 'before' : 'after',
+  }
+}
+
+/**
+ * The server's actions a person would pick from a list: the configuration file's own (rex.action
+ * in init.lua), and those of a block type that carry a title, such as Clear Terminal. The rest of
+ * a block type's actions are calls for programs, with nothing a person could say to them.
+ */
+function pickableActions(actions) {
+  const out = []
+  for (const a of Array.isArray(actions) ? actions : []) {
+    if (!a || typeof a.name !== 'string' || !a.name) continue
+    const title = typeof a.title === 'string' ? a.title.trim() : ''
+    if (a.kind !== 'lua' && !title) continue
+    out.push({ name: a.name, title: title || a.name, description: typeof a.description === 'string' ? a.description : '', lua: a.kind === 'lua' })
+  }
+  return out
+}
+
+/**
+ * The workspace folder a directory belongs to: the innermost of `roots` ([{name, path}]) that is
+ * the directory or holds it. null when it is in none of them.
+ */
+function rootOf(roots, dir) {
+  let best = null
+  for (const r of roots || []) {
+    if (!r || !r.path || !isInside(r.path, dir)) continue
+    if (!best || r.path.length > best.path.length) best = r
+  }
+  return best
+}
+
+/**
+ * The workspace folder a key binding's argument names: by the name VS Code shows for it, by its
+ * path, or by its place among the folders, counted from 1. null when it names none, or more than one.
+ */
+function rootNamed(roots, want) {
+  const all = roots || []
+  if (Number.isInteger(want)) return all[want - 1] || null
+  if (typeof want !== 'string' || !want) return null
+  const byPath = all.filter((r) => r.path === want)
+  if (byPath.length === 1) return byPath[0]
+  const exact = all.filter((r) => r.name === want)
+  if (exact.length === 1) return exact[0]
+  const loose = all.filter((r) => String(r.name).toLowerCase() === want.toLowerCase())
+  return loose.length === 1 ? loose[0] : null
+}
+
+/** Is VS Code's version, such as "1.150.0" or "1.151.0-insider", at least major.minor? */
+function versionAtLeast(version, major, minor) {
+  const m = /^(\d+)\.(\d+)/.exec(String(version || ''))
+  return !!m && (Number(m[1]) > major || (Number(m[1]) === major && Number(m[2]) >= minor))
+}
+
+/**
+ * Text that did not come from this extension (an error from the Rex server, which may quote a
+ * configuration file action or a program), made fit for a VS Code notification as
+ * notificationText does it: no control or invisible characters, no "$(" icon, no "](" that would
+ * make a link, and no more than 300 characters.
+ */
+function plainMessage(text) {
+  const line = plain(
+    String(text == null ? '' : text)
+      .replace(UNPRINTABLE, ' ')
+      .replace(/\s+/g, ' ')
+      .trim(),
+  ).replace(/\]\(/g, '] (')
+  return Array.from(line).length > MAX_NOTIFICATION ? cut(line, MAX_NOTIFICATION - 1).trimEnd() + '…' : line
+}
+
 // Script names that say nothing about the program: the interpreter's own name is no worse.
 const GENERIC_SCRIPT = /^(index|main|cli|app|bin|run|start|__main__)$/i
 
 /**
- * The program in the foreground of a terminal, from its `process` method: claude, zsh, vim...
+ * The program in the foreground of a pane, from its `process` method: claude, zsh, vim...
  * A program that is a script (Codex installed with npm runs as `node .../bin/codex`) is named after
  * the script, which Rex reports for interpreters, not after node or python.
  */
@@ -113,7 +311,7 @@ function programName(proc) {
   const fg = proc && proc.foreground
   if (!fg || typeof fg !== 'object') return ''
   const name = path.basename(String(fg.argv0 || fg.name || '')).replace(/^-/, '')
-  if (name === 'login') return '' // what a new terminal runs for an instant before its shell starts
+  if (name === 'login') return '' // what a new pane runs for an instant before its shell starts
   if (typeof fg.script === 'string' && fg.script) {
     const script = path.basename(fg.script).replace(/\.(c|m)?(j|t)sx?$|\.py$|\.rb$|\.pl$|\.php$|\.sh$/i, '')
     if (script && !GENERIC_SCRIPT.test(script)) return script
@@ -121,7 +319,7 @@ function programName(proc) {
   return name
 }
 
-/** One word for what the programs in a terminal say they are doing, from `program_status`. */
+/** One word for what the programs in a pane say they are doing, from `program_status`. */
 function programState(status) {
   const states = ((status && status.records) || []).map((r) => r && r.state)
   return ['blocked', 'error', 'working', 'done'].find((s) => states.includes(s)) || 'idle'
@@ -132,10 +330,10 @@ function programState(status) {
  * foreground program, then a label the user gave the pane.
  */
 function paneName(p, info) {
-  if (p && p.windowLabel && p.paneCount === 1) return p.windowLabel
+  if (p && p.tabLabel && p.paneCount === 1) return p.tabLabel
   if (info && info.program) return info.program
-  if (p && p.blockLabel && p.blockLabel !== 'shell') return p.blockLabel
-  if (p && p.windowLabel) return p.windowLabel
+  if (p && p.paneLabel && p.paneLabel !== 'shell') return p.paneLabel
+  if (p && p.tabLabel) return p.tabLabel
   return 'shell'
 }
 
@@ -219,20 +417,20 @@ function clientLabel(folderName) {
   return cut(`vscode:${name || 'window'}`, MAX_CLIENT_LABEL)
 }
 
-// --- what a terminal made here starts with -------------------------------------
+// --- what a pane made here starts with -----------------------------------------
 
 /**
- * The environment variables a terminal that Rex Tabs creates starts with, or undefined for none.
+ * The environment variables a pane that Rex Tabs creates starts with, or undefined for none.
  * There is one, ever: CLAUDE_CODE_AUTO_CONNECT_IDE=true, Claude Code's documented switch for
  * connecting to the editor from a terminal it does not recognise as the editor's own. `mode` is the
  * setting: 'on', 'off', or 'auto', which sets it only where the Claude Code extension is installed.
  * Never outside a folder on this machine (`local`): the editor Claude would look for is not there.
  *
- * Nothing else may be added here. A Rex terminal keeps its environment for life and outlives the
+ * Nothing else may be added here. A pane keeps its environment for life and outlives the
  * window, so anything that names this window (a socket, a port, a token) would go stale in it, and
- * anything that makes the terminal claim to be VS Code's own would be untrue.
+ * anything that makes the pane claim to be VS Code's own terminal would be untrue.
  */
-function terminalEnv({ mode, claudeExtension, local }) {
+function paneEnv({ mode, claudeExtension, local }) {
   if (!local) return undefined
   const wanted = mode === 'on' || (mode !== 'off' && !!claudeExtension) // an unknown value counts as the default, 'auto'
   return wanted ? { CLAUDE_CODE_AUTO_CONNECT_IDE: 'true' } : undefined
@@ -342,14 +540,14 @@ function performVerdict({ enabled, principal, uid, setting }) {
 
 /**
  * May a file named by a request be opened here? The path means something only on the computer
- * the request came from, so the requester has to be on this one, and the terminal it says it runs
- * in must not be on another machine (`blockHostId`, when the terminal is known here, against the
- * server's own `serverHostId`). The block in a request is a hint the server does not check, so it
+ * the request came from, so the requester has to be on this one, and the pane it says it runs
+ * in must not be on another machine (`paneHostId`, when the pane is known here, against the
+ * server's own `serverHostId`). The pane in a request is a hint the server does not check, so it
  * can only narrow what is opened, never widen it.
  */
-function fileVerdict({ principal, blockHostId, serverHostId }) {
+function fileVerdict({ principal, paneHostId, serverHostId }) {
   if (!principal || principal.transport !== 'unix') return { code: 'refused', message: 'Rex Tabs in VS Code opens files only for programs on this computer.' }
-  if (blockHostId && serverHostId && blockHostId !== serverHostId) {
+  if (paneHostId && serverHostId && paneHostId !== serverHostId) {
     return { code: 'refused', message: 'That file is on another computer: the pane it was asked from runs on another machine, and Rex Tabs in VS Code opens only files on this one.' }
   }
   return null
@@ -409,23 +607,23 @@ function requesterForLog(requester) {
   return Number.isInteger(p.pid) ? `${who}, pid ${p.pid}` : who
 }
 
-// --- a terminal's events ------------------------------------------------------------
+// --- a pane's events ----------------------------------------------------------------
 
 const INFO_EVENTS = new Set(['process_changed', 'program_status_changed', 'program_status_removed', 'title_changed'])
 
 /**
- * What this window does about a terminal's event, in one place. Every client attached to the
+ * What this window does about a pane's event, in one place. Every client attached to the
  * session receives every event, so anything with an effect outside the status bar is done by one
- * client only: the terminal's owner (`owned`), which is unique across all Rex clients.
+ * client only: the pane's owner (`owned`), which is unique across all Rex clients.
  *
- *   'info'       what runs in the terminal, or what it says it is doing, may have changed
- *   'bell'       mark the terminal: shown by every window that lists it, unless another client owns
- *                the terminal (`elsewhere`). It is in use there, where the bell was heard, and
+ *   'info'       what runs in the pane, or what it says it is doing, may have changed
+ *   'bell'       mark the pane: shown by every window that lists it, unless another client owns
+ *                the pane (`elsewhere`). It is in use there, where the bell was heard, and
  *                nothing would tell this window that it was looked at
  *   'progress'   show the progress a program reports: the same
  *   'notify'     show the notification a program asked for: the owner only
  *   'clipboard'  a program copied text: the owner only, and only while this window has no stream
- *                (`stream`) of the terminal, because VS Code's emulator already copies what it reads
+ *                (`stream`) of the pane, because VS Code's emulator already copies what it reads
  *   'ignore'     everything else. url_clicked and selection_copied report what another client's
  *                mouse did, and that client acts on them. child_exited, size_changed and the
  *                rest are acted on elsewhere, or by nobody. So is a name this version does not know.
@@ -452,9 +650,9 @@ function progressOf(data) {
 const STATE_ICON = { working: '$(sync~spin)', blocked: '$(bell-dot)', done: '$(check)', error: '$(error)' }
 
 /**
- * The marks on a terminal's status bar entry: `prefix` goes before its number and name, `suffix`
+ * The marks on a pane's status bar entry: `prefix` goes before its number and name, `suffix`
  * after them, and `notes` are the tooltip's words for the same. `state` is the program's own
- * report (programState), `bell` whether the terminal rang and has not been looked at since,
+ * report (programState), `bell` whether the pane rang and has not been looked at since,
  * `progress` what progressOf returned. The same picture is never drawn twice in one entry.
  */
 function paneBadge({ state, bell, progress } = {}) {
@@ -510,21 +708,21 @@ function notificationText(name, title, body) {
 }
 
 /**
- * `allow(blockId, text, now)` says whether a notification may be shown, and counts it if so: at
- * most one per terminal every `perPaneMs`, and never the same line from the same terminal twice
+ * `allow(paneId, text, now)` says whether a notification may be shown, and counts it if so: at
+ * most one per pane every `perPaneMs`, and never the same line from the same pane twice
  * within `sameTextMs`. A program in a loop must not be able to bury the window in notifications.
- * The same line from another terminal is another notification: two panes that run the same
+ * The same line from another pane is another notification: two panes that run the same
  * program have the same name and say the same words, and each is waiting for its own answer.
  */
 function notifyGate({ perPaneMs = 2000, sameTextMs = 5000 } = {}) {
   const byPane = new Map()
   const byText = new Map()
-  return function allow(blockId, text, now) {
+  return function allow(paneId, text, now) {
     for (const [key, at] of byPane) if (now - at >= perPaneMs) byPane.delete(key)
     for (const [key, at] of byText) if (now - at >= sameTextMs) byText.delete(key)
-    const line = JSON.stringify([blockId, text])
-    if (byPane.has(blockId) || byText.has(line)) return false
-    byPane.set(blockId, now)
+    const line = JSON.stringify([paneId, text])
+    if (byPane.has(paneId) || byText.has(line)) return false
+    byPane.set(paneId, now)
     byText.set(line, now)
     return true
   }
@@ -539,6 +737,17 @@ module.exports = {
   resolveSocket,
   panes,
   paneNumber,
+  stepTab,
+  stepPane,
+  tabPane,
+  rootOf,
+  rootNamed,
+  versionAtLeast,
+  plainMessage,
+  OWN_ACTIONS,
+  ownAction,
+  splitRequest,
+  pickableActions,
   programName,
   programState,
   paneName,
@@ -550,7 +759,7 @@ module.exports = {
   historyLines,
   plain,
   clientLabel,
-  terminalEnv,
+  paneEnv,
   openTarget,
   performVerdict,
   fileVerdict,

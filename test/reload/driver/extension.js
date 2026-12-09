@@ -54,10 +54,10 @@ async function main() {
   const stage = fs.existsSync(file('stage')) ? fs.readFileSync(file('stage'), 'utf8') : '1'
   if (stage === '1') {
     fs.writeFileSync(file('driver.log'), '')
-    await waitFor('the first Rex terminal', 30000, () => vscode.window.terminals.length >= 1)
+    await waitFor('the first pane\'s terminal', 30000, () => vscode.window.terminals.length >= 1)
     await sleep(1500)
     for (const n of [2, 3]) {
-      await vscode.commands.executeCommand('rexTabs.newTab')
+      await vscode.commands.executeCommand('rexTabs.client.tab.new')
       await waitFor(`${n} terminals`, 15000, () => vscode.window.terminals.length >= n)
       await sleep(800)
     }
@@ -65,7 +65,7 @@ async function main() {
     // the last terminal goes to a second editor group, as when a tab is dragged or split to the side
     await vscode.commands.executeCommand('workbench.action.moveEditorToNextGroup')
     await sleep(2000)
-    // Typing in a terminal makes it this window's own. The first terminal of a new session is nobody's until then.
+    // Typing in a terminal makes its pane this window's own. The first pane of a new session is nobody's until then.
     await typeInto('before-reload')
     dump('three terminals open')
     await handOver(1)
@@ -85,7 +85,7 @@ async function main() {
     fs.writeFileSync(file('stage'), '3b')
     await sleep(7000)
     dump('after the extension host restart')
-    await handOver(4) // nothing typed yet: launch.js looks at who owns the terminals
+    await handOver(4) // nothing typed yet: launch.js looks at who owns the panes
     await typeInto('after-restart')
     dump('end')
     fs.writeFileSync(file('ready5'), '')

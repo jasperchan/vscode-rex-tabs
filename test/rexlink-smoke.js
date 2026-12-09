@@ -3,17 +3,17 @@
 /**
  * Headless smoke test for rexlink.js against a live Rex server.
  *
- *   node test/rexlink-smoke.js <session label or ID> <block ID> [socket path]
+ *   node test/rexlink-smoke.js <session label or ID> <pane ID> [socket path]
  *
- * It creates nothing: point it at a scratch session's terminal block. It takes
- * ownership of that block, types into it and resizes it, so never aim it at a
- * terminal someone is using. Exits 0 on success, 1 with a reason otherwise.
+ * It creates nothing: point it at a scratch session's pane. It takes
+ * ownership of that pane, types into it and resizes it, so never aim it at a
+ * pane someone is using. Exits 0 on success, 1 with a reason otherwise.
  */
 const os = require('os')
 const path = require('path')
 const { connect } = require('../rexlink')
 
-const [sessionArg, blockArg, socketArg] = process.argv.slice(2)
+const [sessionArg, paneArg, socketArg] = process.argv.slice(2)
 const socketPath = socketArg || process.env.REX_SOCKET || path.join(os.homedir(), 'Library/Application Support/rex/server.sock')
 
 function fail(reason) {
@@ -30,7 +30,7 @@ function withTimeout(promise, ms, what) {
 }
 
 async function main() {
-  if (!sessionArg || !blockArg) fail('usage: rexlink-smoke.js <session label or ID> <block ID> [socket path]')
+  if (!sessionArg || !paneArg) fail('usage: rexlink-smoke.js <session label or ID> <pane ID> [socket path]')
 
   const link = await connect({ socketPath, clientLabel: 'rexlink-smoke' })
   console.log(`connected: api revision ${link.apiRevision}, ${link.clientId}`)
@@ -47,7 +47,7 @@ async function main() {
   }
   await link.watchSession(sessionId)
 
-  const term = await link.openTerminal({ sessionId, blockId: blockArg, cols: 100, rows: 30, own: true })
+  const term = await link.openTerminal({ sessionId, paneId: paneArg, cols: 100, rows: 30, own: true })
   let received = Buffer.alloc(0)
   let sawOutput = null
   let sawSnapshot = null
@@ -79,17 +79,17 @@ async function main() {
   const snapshotBytes = await withTimeout(snapshot, 10000, 'the snapshot')
   console.log(`snapshot: ${snapshotBytes} bytes of VT (binary Ghostty snapshot in the stream: ${term.snapshotBytes} bytes, skipped)`)
 
-  let size = await link.blockCall(sessionId, blockArg, 'size')
+  let size = await link.paneCall(sessionId, paneArg, 'size')
   console.log(`size after open: ${size.columns}x${size.rows}, owner ${size.owner}`)
   if (size.columns !== 100 || size.rows !== 30) fail(`open at 100x30 gave ${size.columns}x${size.rows}`)
-  if (size.owner !== link.clientId) fail(`block owner is ${size.owner}, not this client ${link.clientId}`)
+  if (size.owner !== link.clientId) fail(`pane owner is ${size.owner}, not this client ${link.clientId}`)
 
   term.write('echo rexlink-$((6*7))\n')
   await withTimeout(output, 10000, '"rexlink-42" in the output')
   console.log(`output: saw rexlink-42 (${received.length} live bytes)`)
 
   await term.resize(90, 25)
-  size = await link.blockCall(sessionId, blockArg, 'size')
+  size = await link.paneCall(sessionId, paneArg, 'size')
   console.log(`size after resize: ${size.columns}x${size.rows}`)
   if (size.columns !== 90 || size.rows !== 25) fail(`resize to 90x25 gave ${size.columns}x${size.rows}`)
 

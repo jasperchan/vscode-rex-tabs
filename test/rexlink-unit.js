@@ -349,7 +349,7 @@ test('control: hello, call, error code, timeout, events, close', async () => {
   state.control.event({ type: 'session_event', payload: { session_id: 'session:1', event: { type: 'block_event', payload: { block_id: 'block:1', creator_name: 'com.superlogical.terminal', name: 'child_exited', payload: { exit_code: 2 } } } } }, 1)
   state.control.event({ type: 'session_destroyed', payload: { session_id: 'session:1' } }, 2)
   await sleep(50)
-  assert.deepStrictEqual(events.map((e) => [e.seq, e.type, e.sessionId, e.blockId, e.name]), [[1, 'session_event', 'session:1', 'block:1', 'child_exited'], [2, 'session_destroyed', undefined, undefined, undefined]])
+  assert.deepStrictEqual(events.map((e) => [e.seq, e.type, e.sessionId, e.paneId, e.name]), [[1, 'session_event', 'session:1', 'block:1', 'child_exited'], [2, 'session_destroyed', undefined, undefined, undefined]])
   assert.deepStrictEqual(events[0].data, { exit_code: 2 })
   // Server goes away: pending calls fail, 'close' carries an error.
   const closed = new Promise((r) => link.on('close', r))
@@ -401,7 +401,7 @@ test('keepalive: a server that stops answering is reported, on the control conne
     const { srv, state } = await mockRex((c) => c.send(2, EMPTY_SNAPSHOT))
     srv.control.pong = true
     const link = await connect({ socketPath: srv.sock, keepaliveMs: 120, keepaliveTimeoutMs: 100 })
-    const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: true })
+    const term = await link.openTerminal({ sessionId: 's', paneId: 'b', own: true })
     const linkClosed = new Promise((r) => link.on('close', r))
     const termClosed = new Promise((r) => term.on('close', r))
     await sleep(600)
@@ -419,7 +419,7 @@ test('keepalive: a server that stops answering is reported, on the control conne
       assert.deepStrictEqual([info.reason, info.code, info.error.code], ['connection_lost', 1006, 'REX_UNRESPONSIVE'])
       await sleep(50)
       assert.ok(!link.closed, 'the control connection is unaffected')
-      assert.ok(!names(state).includes('session.disown_block'), 'a lost stream does not give the block up: ownership does not depend on the stream, and the consumer opens it again')
+      assert.ok(!names(state).includes('session.disown_block'), 'a lost stream does not give the pane up: ownership does not depend on the stream, and the consumer opens it again')
       link.close()
     }
     srv.close()
@@ -599,7 +599,7 @@ test('input filter: terminal replies are recognised, keys are not', () => {
   for (const k of keys) assert.strictEqual(replyLength(k, 0), 0, JSON.stringify(k))
 })
 
-test('terminal: snapshot split across messages, paint, held output, rex messages, ordered writes, block close', async () => {
+test('terminal: snapshot split across messages, paint, held output, rex messages, ordered writes, pane close', async () => {
   const rec = (tag, n) => {
     const b = Buffer.alloc(10 + n, 0x5f)
     b.writeUInt16LE(tag, 0)
@@ -620,7 +620,7 @@ test('terminal: snapshot split across messages, paint, held output, rex messages
     }, 120)
   })
   const link = await connect({ socketPath: srv.sock })
-  const term = await link.openTerminal({ sessionId: 'session:1', blockId: 'block:1', cols: 80, rows: 24, own: true })
+  const term = await link.openTerminal({ sessionId: 'session:1', paneId: 'block:1', cols: 80, rows: 24, own: true })
   const log = []
   term.on('snapshot', (i) => log.push(['snapshot', i.reason]))
   term.on('data', (b) => log.push(['data', b.toString('latin1')]))
@@ -651,7 +651,7 @@ test('terminal: snapshot split across messages, paint, held output, rex messages
   assert.ok(state.writes.length < 21, 'writes were batched while one was in flight')
   state.data.send(8, Buffer.concat([Buffer.from([0x0f, 0xa0]), Buffer.from('block closed')]))
   state.data.onFrame = (f) => f.opcode === 8 && state.data.socket.end()
-  assert.deepStrictEqual(await closed, { reason: 'block_closed', code: 4000, wsReason: 'block closed', exitCode: 7 })
+  assert.deepStrictEqual(await closed, { reason: 'pane_closed', code: 4000, wsReason: 'block closed', exitCode: 7 })
   link.close()
   srv.close()
 })
@@ -666,13 +666,13 @@ test('terminal: what shares a socket read with the WELCOME still reaches listene
     },
   })
   const link = await connect({ socketPath: srv.sock })
-  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false })
+  const term = await link.openTerminal({ sessionId: 's', paneId: 'b', own: false })
   assert.deepStrictEqual([term.size, term.exit, term.closed], [null, null, false], 'nothing has been processed yet')
   const got = []
   term.on('message', (msg) => got.push(msg.type))
   term.on('close', (info) => got.push('close:' + info.reason + ':' + info.exitCode))
   await sleep(150)
-  assert.deepStrictEqual(got, ['resize', 'theme', 'child_exited', 'close:block_closed:3'])
+  assert.deepStrictEqual(got, ['resize', 'theme', 'child_exited', 'close:pane_closed:3'])
   link.close()
   srv.close()
 })
@@ -684,7 +684,7 @@ test('terminal: output that arrived before the screen was asked for is in the pa
     setTimeout(() => c.send(2, Buffer.from('new;')), 10) // while the screen is being read
   })
   const link = await connect({ socketPath: srv.sock })
-  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false })
+  const term = await link.openTerminal({ sessionId: 's', paneId: 'b', own: false })
   const log = []
   term.on('message', (msg) => log.push('<' + msg.type + '>'))
   term.on('data', (b) => log.push(b.toString('latin1')))
@@ -702,7 +702,7 @@ test('terminal: dispose() inside a snapshot or data handler ends the events ther
       setTimeout(() => ['held-1;', 'held-2;', 'held-3;'].forEach((s) => c.send(2, Buffer.from(s))), 10)
     })
     const link = await connect({ socketPath: srv.sock })
-    const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false })
+    const term = await link.openTerminal({ sessionId: 's', paneId: 'b', own: false })
     const got = []
     term.on('snapshot', () => {
       got.push('snapshot')
@@ -727,7 +727,7 @@ test('terminal: a repaint re-sends the escape sequence the emulator was in the m
     c.send(2, EMPTY_SNAPSHOT)
   })
   const link = await connect({ socketPath: srv.sock })
-  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false })
+  const term = await link.openTerminal({ sessionId: 's', paneId: 'b', own: false })
   const log = []
   term.on('snapshot', (i) => log.push('<' + i.reason + '>'))
   term.on('data', (b) => log.push(b.toString('latin1')))
@@ -760,7 +760,7 @@ test('terminal: painted on the alternate screen, painted again when the program 
     },
   )
   const link = await connect({ socketPath: srv.sock })
-  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false })
+  const term = await link.openTerminal({ sessionId: 's', paneId: 'b', own: false })
   const log = []
   term.on('snapshot', (i) => log.push('<' + i.reason + '>'))
   term.on('data', (b) => log.push(b.toString('latin1')))
@@ -783,7 +783,7 @@ test('terminal: a stream that never pauses is painted once, not reset again and 
     timer = setInterval(() => c.send(2, Buffer.from(`line ${n++}\r\n`)), 20)
   })
   const link = await connect({ socketPath: srv.sock })
-  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false })
+  const term = await link.openTerminal({ sessionId: 's', paneId: 'b', own: false })
   const reasons = []
   let text = ''
   term.on('snapshot', (i) => reasons.push(i.reason))
@@ -808,7 +808,7 @@ test('input filter: what a person typed is told apart from what the emulator sen
 test('input: replies from the emulator are not typed; a large paste is cut to fit the message limit', async () => {
   const { srv, state } = await mockRex((c) => c.send(2, EMPTY_SNAPSHOT), { limit: 70000 })
   const link = await connect({ socketPath: srv.sock })
-  const term = await link.openTerminal({ sessionId: 'session:1', blockId: 'block:1', own: false })
+  const term = await link.openTerminal({ sessionId: 'session:1', paneId: 'block:1', own: false })
   await sleep(60)
   const typed = ['ls\r', '\x1b[7;9R', '\x1b[A', '\x1b[?1;2c\x1b]11;rgb:0000/0000/0000\x1b\\', 'x\x1b[0ny', '\x1b[1;5R', '\x1b[200~paste \x1b[6n \x1b[0n kept', ' whole \x1b[5;5R\x1b[20', '1~\x1b[5;5R', 'end']
   for (const t of typed) term.write(t)
@@ -833,7 +833,7 @@ test('input: replies from the emulator are not typed; a large paste is cut to fi
 test('terminal: resize ignores sizes that are not numbers of at least 1', async () => {
   const { srv, state } = await mockRex((c) => c.send(2, EMPTY_SNAPSHOT))
   const link = await connect({ socketPath: srv.sock })
-  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', cols: undefined, rows: 0, own: true })
+  const term = await link.openTerminal({ sessionId: 's', paneId: 'b', cols: undefined, rows: 0, own: true })
   assert.ok(!names(state).includes('block.method:resize'), 'no size, no resize on open')
   await term.resize(0, 0)
   await term.resize(NaN, undefined)
@@ -846,7 +846,7 @@ test('terminal: resize ignores sizes that are not numbers of at least 1', async 
   srv.close()
 })
 
-test('terminal: a failed open gives the block back; one terminal per block; reopening after dispose waits', async () => {
+test('terminal: a failed open gives the pane back; one terminal per pane; reopening after dispose waits', async () => {
   let reject = 3
   const { srv, state } = await mockRex(null, {
     onRequest: (msg, reply) => {
@@ -868,26 +868,26 @@ test('terminal: a failed open gives the block back; one terminal per block; reop
     },
   })
   const link = await connect({ socketPath: srv.sock })
-  // 1. The stream is refused after the block was taken and resized: both are undone before the rejection.
-  await assert.rejects(link.openTerminal({ sessionId: 's', blockId: 'b', cols: 61, rows: 17, own: true }), (e) => e.code === 'REX_DATA_REJECTED' && e.rejectReason === 3)
+  // 1. The stream is refused after the pane was taken and resized: both are undone before the rejection.
+  await assert.rejects(link.openTerminal({ sessionId: 's', paneId: 'b', cols: 61, rows: 17, own: true }), (e) => e.code === 'REX_DATA_REJECTED' && e.rejectReason === 3)
   assert.deepStrictEqual(names(state), ['session.attach', 'block.method:size', 'session.own_block', 'block.method:resize', 'data.connect', 'block.method:resize', 'session.disown_block'])
   assert.deepStrictEqual(state.requests[5].payload.args, { columns: 70, rows: 20 })
   // 2. Reason 2 (the server still holds a stream this client closed) is retried with a new ticket.
   reject = 2
   setTimeout(() => (reject = 0), 50)
   state.requests.length = 0
-  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', cols: 61, rows: 17, own: true })
+  const term = await link.openTerminal({ sessionId: 's', paneId: 'b', cols: 61, rows: 17, own: true })
   assert.ok(names(state).filter((x) => x === 'data.connect').length >= 2)
   assert.ok(!names(state).includes('session.disown_block'))
-  // 3. A second terminal on the same block is refused without a single request.
+  // 3. A second terminal on the same pane is refused without a single request.
   state.requests.length = 0
-  await assert.rejects(link.openTerminal({ sessionId: 's', blockId: 'b', cols: 10, rows: 10, own: true }), (e) => e.code === 'REX_DATA_REJECTED' && e.rejectReason === 2)
+  await assert.rejects(link.openTerminal({ sessionId: 's', paneId: 'b', cols: 10, rows: 10, own: true }), (e) => e.code === 'REX_DATA_REJECTED' && e.rejectReason === 2)
   assert.deepStrictEqual(names(state), [])
   // 4. dispose() then open at once: the new stream is requested only after the old one is gone and disowned.
   const order = []
   state.datas[state.datas.length - 1].socket.on('close', () => order.push('old stream closed'))
   term.dispose()
-  const again = await link.openTerminal({ sessionId: 's', blockId: 'b', cols: 61, rows: 17, own: false })
+  const again = await link.openTerminal({ sessionId: 's', paneId: 'b', cols: 61, rows: 17, own: false })
   order.push('reopened')
   assert.deepStrictEqual(order, ['old stream closed', 'reopened'])
   // a viewer with a size says so before its stream opens, so the stream's first size message already reflects it
@@ -897,7 +897,7 @@ test('terminal: a failed open gives the block back; one terminal per block; reop
   srv.close()
 })
 
-test('terminal: taking a block, and a take that is answered only after dispose()', async () => {
+test('terminal: taking a pane, and a take that is answered only after dispose()', async () => {
   let answerTake = null
   let hold = false
   const { srv, state } = await mockRex((c) => c.send(2, EMPTY_SNAPSHOT), {
@@ -909,8 +909,8 @@ test('terminal: taking a block, and a take that is answered only after dispose()
   })
   const link = await connect({ socketPath: srv.sock })
   const open = async (opts) => {
-    const term = await link.openTerminal({ sessionId: 's', blockId: 'b', ...opts })
-    // the mock's stream answers a close, so that the next open on this block does not wait for it
+    const term = await link.openTerminal({ sessionId: 's', paneId: 'b', ...opts })
+    // the mock's stream answers a close, so that the next open on this pane does not wait for it
     state.data.onFrame = (f) => {
       if (f.opcode !== 8) return
       state.data.send(8, f.payload)
@@ -927,7 +927,7 @@ test('terminal: taking a block, and a take that is answered only after dispose()
     return answer
   }
 
-  // 1. A viewer takes the block: the take, then the size it asked for. From then on dispose() gives the block up.
+  // 1. A viewer takes the pane: the take, then the size it asked for. From then on dispose() gives the pane up.
   let term = await open({ cols: 80, rows: 24, own: false })
   await term.takeOwnership()
   assert.deepStrictEqual(names(state), ['session.own_block', 'block.method:resize'])
@@ -936,7 +936,7 @@ test('terminal: taking a block, and a take that is answered only after dispose()
   await waitFor(() => names(state).includes('session.disown_block'))
 
   // 2. dispose() while the take is on its way: nothing is given up then, because nothing is owned yet.
-  //    When the take is answered the terminal is closed, so the block is given up and no size is sent.
+  //    When the take is answered the terminal is closed, so the pane is given up and no size is sent.
   term = await open({ cols: 80, rows: 24, own: false })
   hold = true
   let taking = term.takeOwnership()
@@ -951,7 +951,7 @@ test('terminal: taking a block, and a take that is answered only after dispose()
   assert.deepStrictEqual(names(state), ['session.own_block', 'session.disown_block'], 'given up once the take was answered, and not resized')
   assert.strictEqual(term.own, false)
 
-  // 3. The same, but a terminal opened on the block since then means to own it: the late answer must not give its block away.
+  // 3. The same, but a terminal opened on the pane since then means to own it: the late answer must not give its pane away.
   hold = false
   term = await open({ cols: 80, rows: 24, own: false })
   hold = true
@@ -959,14 +959,14 @@ test('terminal: taking a block, and a take that is answered only after dispose()
   answer = await taken()
   term.dispose()
   hold = false
-  const owner = await link.openTerminal({ sessionId: 's', blockId: 'b', cols: 80, rows: 24, own: true })
+  const owner = await link.openTerminal({ sessionId: 's', paneId: 'b', cols: 80, rows: 24, own: true })
   state.requests.length = 0
   answer()
   await taking
   await sleep(50)
-  assert.ok(!names(state).includes('session.disown_block'), 'the block is the new terminal\'s')
+  assert.ok(!names(state).includes('session.disown_block'), 'the pane is the new terminal\'s')
 
-  // 4. A stream that dropped while the take was on its way keeps the block: the consumer opens it again.
+  // 4. A stream that dropped while the take was on its way keeps the pane: the consumer opens it again.
   owner._close({ reason: 'connection_lost' })
   term = await open({ cols: 80, rows: 24, own: false })
   hold = true
@@ -984,7 +984,7 @@ test('terminal: taking a block, and a take that is answered only after dispose()
 test('terminal: a REJECT fails openTerminal; dispose closes with 1000 and disowns', async () => {
   const { srv, state } = await mockRex((c) => c.send(2, EMPTY_SNAPSHOT))
   const link = await connect({ socketPath: srv.sock })
-  const term = await link.openTerminal({ sessionId: 'session:1', blockId: 'block:1', cols: 80, rows: 24, own: true })
+  const term = await link.openTerminal({ sessionId: 'session:1', paneId: 'block:1', cols: 80, rows: 24, own: true })
   const closed = new Promise((r) => term.on('close', r))
   state.data.onFrame = (f) => {
     if (f.opcode === 8) {
@@ -1022,7 +1022,7 @@ test('terminal: a REJECT fails openTerminal; dispose closes with 1000 and disown
     }
   })
   const link2 = await connect({ socketPath: rejecting.sock })
-  await assert.rejects(link2.openTerminal({ sessionId: 's', blockId: 'b', cols: 1, rows: 1, own: false }), (e) => e.code === 'REX_DATA_REJECTED' && e.rejectReason === 1)
+  await assert.rejects(link2.openTerminal({ sessionId: 's', paneId: 'b', cols: 1, rows: 1, own: false }), (e) => e.code === 'REX_DATA_REJECTED' && e.rejectReason === 1)
   link2.close()
   rejecting.close()
 })
@@ -1099,7 +1099,7 @@ test('stream: pause() stops the reading and resume() carries on where it stopped
     c.send(2, EMPTY_SNAPSHOT)
   })
   const link = await connect({ socketPath: srv.sock })
-  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false })
+  const term = await link.openTerminal({ sessionId: 's', paneId: 'b', own: false })
   const got = []
   let text = ''
   term.on('data', (b) => (text += b.toString('latin1')))
@@ -1131,7 +1131,7 @@ test('keepalive: a paused stream is not given up, and is watched again once it i
   const { srv, state } = await mockRex((c) => c.send(2, EMPTY_SNAPSHOT))
   srv.control.pong = true
   const link = await connect({ socketPath: srv.sock, keepaliveMs: 100, keepaliveTimeoutMs: 80 })
-  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false })
+  const term = await link.openTerminal({ sessionId: 's', paneId: 'b', own: false })
   let closed = null
   term.on('close', (info) => (closed = info))
   await sleep(250)
@@ -1159,7 +1159,7 @@ test('keepalive: a paused stream is not given up, and is watched again once it i
   srv.close()
 })
 
-test('stream: dispose() and a block that closes while paused', async () => {
+test('stream: dispose() and a pane that closes while paused', async () => {
   let stream
   const { srv, state } = await mockRex((c) => {
     stream = c
@@ -1172,8 +1172,8 @@ test('stream: dispose() and a block that closes while paused', async () => {
     }
   })
   const link = await connect({ socketPath: srv.sock })
-  // 1. dispose() while paused: the close handshake still completes at once, and the block can be opened again.
-  let term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false })
+  // 1. dispose() while paused: the close handshake still completes at once, and the pane can be opened again.
+  let term = await link.openTerminal({ sessionId: 's', paneId: 'b', own: false })
   await sleep(60)
   term.pause()
   stream.send(2, Buffer.alloc(200000, 0x61))
@@ -1181,10 +1181,10 @@ test('stream: dispose() and a block that closes while paused', async () => {
   const closed = new Promise((r) => term.on('close', r))
   term.dispose()
   assert.deepStrictEqual(await closed, { reason: 'disposed' })
-  term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false })
+  term = await link.openTerminal({ sessionId: 's', paneId: 'b', own: false })
   assert.ok(Date.now() - t0 < 1000, `reopened ${Date.now() - t0} ms after dispose(), without waiting for the close timer`)
   assert.deepStrictEqual(state.closeCodes, [1000])
-  // 2. The block closes in Rex while the stream is paused: reported as soon as it is read again.
+  // 2. The pane closes in Rex while the stream is paused: reported as soon as it is read again.
   let info = null
   let text = ''
   term.on('data', (b) => (text += b.toString('latin1')))
@@ -1197,7 +1197,7 @@ test('stream: dispose() and a block that closes while paused', async () => {
   assert.strictEqual(info, null, 'not seen while paused')
   term.resume()
   await waitUntil('the close', 2000, () => info !== null)
-  assert.deepStrictEqual(info, { reason: 'block_closed', code: 4000, wsReason: 'block closed' })
+  assert.deepStrictEqual(info, { reason: 'pane_closed', code: 4000, wsReason: 'block closed' })
   assert.ok(text.endsWith('last words'), 'what came before the close is still delivered')
   term.resume() // after the close: nothing happens
   link.close()
@@ -1211,7 +1211,7 @@ test('flow: a query goes where it changes nothing, inside a piece of output if n
     c.send(2, EMPTY_SNAPSHOT)
   })
   const link = await connect({ socketPath: srv.sock })
-  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false, flow: { every: 1000 } })
+  const term = await link.openTerminal({ sessionId: 's', paneId: 'b', own: false, flow: { every: 1000 } })
   const E = emulator(term)
   await sleep(100)
   await settled(term, E)
@@ -1266,7 +1266,7 @@ test('flow: the answers are taken out of the input', async () => {
     c.send(2, EMPTY_SNAPSHOT)
   })
   const link = await connect({ socketPath: srv.sock })
-  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false, flow: { every: 1000 } })
+  const term = await link.openTerminal({ sessionId: 's', paneId: 'b', own: false, flow: { every: 1000 } })
   const E = emulator(term)
   E.auto = false
   await sleep(100)
@@ -1313,7 +1313,7 @@ test('flow: the stream is held above the high-water mark and read again below th
     c.send(2, EMPTY_SNAPSHOT)
   })
   const link = await connect({ socketPath: srv.sock })
-  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: true })
+  const term = await link.openTerminal({ sessionId: 's', paneId: 'b', own: true })
   term.setFlow({ every: 4000, high: 40000, low: 12000, stallMs: 5000 })
   const E = emulator(term)
   await sleep(100)
@@ -1380,7 +1380,7 @@ test('flow: an emulator that does not keep up is not waited for: output is dropp
     },
   )
   const link = await connect({ socketPath: srv.sock })
-  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: true, flow: { every: 4000, high: 40000, low: 12000, gapMs: 150, stallMs: 5000, redrawMs: 0, probeMs: 120, notice: '[skipping]' } })
+  const term = await link.openTerminal({ sessionId: 's', paneId: 'b', own: true, flow: { every: 4000, high: 40000, low: 12000, gapMs: 150, stallMs: 5000, redrawMs: 0, probeMs: 120, notice: '[skipping]' } })
   const E = emulator(term)
   await sleep(100)
   await settled(term, E)
@@ -1475,7 +1475,7 @@ test('flow: a viewer never stops the reading; an emulator that never answers is 
     const link = await connect({ socketPath: srv.sock })
     let owner = what !== 'viewer' && what !== 'late'
     // Bursts far smaller than the flood below, so that pacing would show wherever it applies.
-    const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false, flow: { every: what === 'coarse' ? 1e9 : 4000, high: 40000, low: 12000, burst: 8000, burstMs: 5, stallMs: what === 'coarse' ? 5000 : 100, redrawMs: 0, proven: what === 'known', hold: () => owner } })
+    const term = await link.openTerminal({ sessionId: 's', paneId: 'b', own: false, flow: { every: what === 'coarse' ? 1e9 : 4000, high: 40000, low: 12000, burst: 8000, burstMs: 5, stallMs: what === 'coarse' ? 5000 : 100, redrawMs: 0, proven: what === 'known', hold: () => owner } })
     const E = emulator(term)
     E.auto = what === 'viewer' || what === 'coarse'
     // Every time the reading of the stream is stopped, for whatever reason (a hold, or the pause between bursts).
@@ -1496,7 +1496,7 @@ test('flow: a viewer never stops the reading; an emulator that never answers is 
       await waitUntil('output to be dropped', 3000, () => term.flow.state === 'dropping')
       assert.ok(E.log.includes('{dropping:viewer}'))
       assert.deepStrictEqual([term.flow.holds, pauses], [0, 0], 'dropped at once: never held, and not paced either')
-      // The same tab once it owns the terminal: held.
+      // The same terminal once it owns the pane: held.
       owner = true
       E.answer()
       await waitUntil('the repaint', 3000, () => term.flow.state !== 'dropping')
@@ -1511,7 +1511,7 @@ test('flow: a viewer never stops the reading; an emulator that never answers is 
       assert.deepStrictEqual([f.proven, f.holds, f.drops, pauses], [false, 0, 0, 0], 'the reading was never stopped, not even between bursts')
       assert.ok(f.unacked > 1600000 && f.open > 100, 'although far more than the high-water mark is unacknowledged')
     } else if (what === 'known') {
-      // The consumer says this emulator answers (it did on an earlier stream of the same tab): held from the start.
+      // The consumer says this emulator answers (it did on an earlier stream of the same VS Code terminal): held from the start.
       assert.deepStrictEqual([term.flow.proven, term.flow.acks], [true, 0])
       flood()
       await waitUntil('a hold', 3000, () => term.flow.holds === 1)
@@ -1565,7 +1565,7 @@ test('flow: a paint is no backlog, however large: it is not held back, dropped, 
     },
   )
   const link = await connect({ socketPath: srv.sock })
-  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false, flow: { every: 4000, high: 40000, low: 12000, gapMs: 100, stallMs: 600, redrawMs: 0, probeMs: 100, notice: '[skipping]', hold: () => owner } })
+  const term = await link.openTerminal({ sessionId: 's', paneId: 'b', own: false, flow: { every: 4000, high: 40000, low: 12000, gapMs: 100, stallMs: 600, redrawMs: 0, probeMs: 100, notice: '[skipping]', hold: () => owner } })
   const E = emulator(term)
   await waitUntil('the first answer', 3000, () => term.flow.proven)
   const quiet = async (what) => {
@@ -1573,7 +1573,7 @@ test('flow: a paint is no backlog, however large: it is not held back, dropped, 
     await sleep(350) // several rounds of dropping and repainting, if a paint set them off
     assert.deepStrictEqual([formats - before, term.flow.state, term.paused], [0, 'flowing', false], what)
   }
-  // 1. A tab that only views the terminal: the paint is over the mark, and nothing follows from that.
+  // 1. A terminal that only views the pane: the paint is over the mark, and nothing follows from that.
   await term.refresh()
   await quiet('a viewer is not sent into dropping and repainting by its own paint')
   assert.deepStrictEqual([formats, term.flow.drops, term.flow.holds, E.text.includes('[skipping]')], [2, 0, 0, false])
@@ -1624,7 +1624,7 @@ test('flow: output that has no place for a query is no backlog while every query
       c.send(2, EMPTY_SNAPSHOT)
     })
     const link = await connect({ socketPath: srv.sock })
-    const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own, flow: { every: 4000, high: 40000, low: 12000, gapMs: 100, stallMs: 600, redrawMs: 0, probeMs: 100, notice: '[skipping]', hold: own } })
+    const term = await link.openTerminal({ sessionId: 's', paneId: 'b', own, flow: { every: 4000, high: 40000, low: 12000, gapMs: 100, stallMs: 600, redrawMs: 0, probeMs: 100, notice: '[skipping]', hold: own } })
     const E = emulator(term)
     await waitUntil('the first answer', 3000, () => term.flow.proven)
     const who = own ? 'owner' : 'viewer'
@@ -1692,7 +1692,7 @@ test('flow: the paints come as without it, each followed by a query; one that is
     },
   )
   const link = await connect({ socketPath: srv.sock })
-  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: true, flow: { every: 4000, high: 40000, low: 12000, gapMs: 100, redrawMs: 0, probeMs: 100 } })
+  const term = await link.openTerminal({ sessionId: 's', paneId: 'b', own: true, flow: { every: 4000, high: 40000, low: 12000, gapMs: 100, redrawMs: 0, probeMs: 100 } })
   const E = emulator(term)
   await sleep(80)
   await settled(term, E)
@@ -1740,7 +1740,7 @@ test('flow: output is handed on in bursts with a pause between them, not as one 
     c.send(2, EMPTY_SNAPSHOT)
   })
   const link = await connect({ socketPath: srv.sock })
-  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: true, flow: { every: 1e9, high: 1e9, burst: 20000, burstMs: 30 } })
+  const term = await link.openTerminal({ sessionId: 's', paneId: 'b', own: true, flow: { every: 1e9, high: 1e9, burst: 20000, burstMs: 30 } })
   const E = emulator(term)
   // A burst is what is handed on between two pauses of the reading. Counted that way and not by the clock, so
   // that a machine that stalls in the middle of one piece of output does not make one burst look like two.
@@ -1808,7 +1808,7 @@ test('paint: output that arrives during a paint is held up to a limit, then the 
     },
   )
   const link = await connect({ socketPath: srv.sock })
-  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false })
+  const term = await link.openTerminal({ sessionId: 's', paneId: 'b', own: false })
   let text = ''
   const reasons = []
   term.on('snapshot', (i) => reasons.push(i.reason))
@@ -1923,7 +1923,7 @@ test('paint: with historyLines only the head and the end of a large screen are f
     const content = head + lines.join('\r\n') + state
     const { srv, state: server } = await mockRex((c, nonce) => c.send(2, Buffer.concat([EMPTY_SNAPSHOT, Buffer.from(`\x1b_rex1;${nonce};{"type":"resize","cols":80,"rows":24}\x1b\\`, 'latin1')])), { onRequest: screenServer(content, part) })
     const link = await connect({ socketPath: srv.sock })
-    const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false, historyLines: history })
+    const term = await link.openTerminal({ sessionId: 's', paneId: 'b', own: false, historyLines: history })
     let paint = null
     term.on('data', (b) => (paint = paint === null ? b.toString('utf8') : paint))
     await waitUntil('the paint', 3000, () => paint !== null)
@@ -1952,7 +1952,7 @@ test('paint: with historyLines only the head and the end of a large screen are f
   const content = head + lines.join('\r\n') + state
   const { srv, state: server } = await mockRex((c) => c.send(2, EMPTY_SNAPSHOT), { onRequest: screenServer(content, 20000) })
   const link = await connect({ socketPath: srv.sock })
-  const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false })
+  const term = await link.openTerminal({ sessionId: 's', paneId: 'b', own: false })
   let paint = null
   term.on('data', (b) => (paint = paint === null ? b.toString('utf8') : paint))
   await waitUntil('the paint', 3000, () => paint !== null)

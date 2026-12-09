@@ -69,15 +69,15 @@ test('resolveSocket: setting wins, else the first candidate that exists', () => 
 
 test('panes lists terminal blocks in tab order and skips other block kinds', () => {
   const ps = core.panes(VIEW)
-  assert.deepStrictEqual(ps.map((p) => p.blockId), ['block:1', 'block:2', 'block:3'])
+  assert.deepStrictEqual(ps.map((p) => p.paneId), ['block:1', 'block:2', 'block:3'])
   assert.deepStrictEqual(ps.map(core.paneNumber), ['1', '2.1', '2.2'])
-  assert.strictEqual(ps[0].windowLabel, '') // the server's default label is not a name
-  assert.strictEqual(ps[1].windowLabel, 'servers')
-  assert.deepStrictEqual(ps.map((p) => p.focusedInWindow), [true, false, true])
-  assert.deepStrictEqual(ps.map((p) => p.inActiveWindow), [false, true, true])
+  assert.strictEqual(ps[0].tabLabel, '') // the server's default label is not a name
+  assert.strictEqual(ps[1].tabLabel, 'servers')
+  assert.deepStrictEqual(ps.map((p) => p.focusedInTab), [true, false, true])
+  assert.deepStrictEqual(ps.map((p) => p.inActiveTab), [false, true, true])
   assert.deepStrictEqual(core.panes(null), [])
   assert.deepStrictEqual(core.panes({ windows: [{ window_id: 'w', layers: null }] }), [])
-  // who owns a terminal and which machine it runs on come from the view
+  // who owns a pane and which machine it runs on come from the view
   const owned = { windows: [{ window_id: 'w', layers: [{ blocks: [{ ...block('block:9'), owner: 'client:me', host_id: 'host-1' }, block('block:10')] }] }] }
   assert.deepStrictEqual(core.panes(owned).map((p) => [p.owner, p.hostId]), [['client:me', 'host-1'], [null, '']])
 })
@@ -107,7 +107,7 @@ test('paneName: a named tab, then the program, then a named pane', () => {
   assert.strictEqual(core.paneName(one, {}), 'shell')
   assert.strictEqual(core.paneName(two, { program: 'zsh' }), 'zsh') // a split tab: its panes go by program
   assert.strictEqual(core.paneName(three, {}), 'logs')
-  assert.strictEqual(core.paneName({ ...one, windowLabel: 'build' }, { program: 'make' }), 'build')
+  assert.strictEqual(core.paneName({ ...one, tabLabel: 'build' }, { program: 'make' }), 'build')
   assert.strictEqual(core.paneName(undefined, { program: 'vim' }), 'vim')
   assert.strictEqual(core.paneName(undefined, undefined), 'shell')
 })
@@ -157,7 +157,7 @@ test('clientLabel: vscode:<folder>, with nothing a shell would trip over', () =>
   }
 })
 
-test('terminalEnv: the one Claude Code variable, by setting, and never outside a local folder', () => {
+test('paneEnv: the one Claude Code variable, by setting, and never outside a local folder', () => {
   const on = { CLAUDE_CODE_AUTO_CONNECT_IDE: 'true' }
   const table = [
     [{ mode: 'auto', claudeExtension: true, local: true }, on],
@@ -171,15 +171,15 @@ test('terminalEnv: the one Claude Code variable, by setting, and never outside a
     [{ mode: undefined, claudeExtension: true, local: true }, on], // no value, or one this version does not know, is the default: auto
     [{ mode: 'sometimes', claudeExtension: false, local: true }, undefined],
   ]
-  for (const [input, want] of table) assert.deepStrictEqual(core.terminalEnv(input), want, JSON.stringify(input))
+  for (const [input, want] of table) assert.deepStrictEqual(core.paneEnv(input), want, JSON.stringify(input))
 })
 
-test('terminalEnv never passes on anything that names this window or makes the terminal pose as VS Code', () => {
-  // Rex keeps a terminal's environment for the terminal's life; Codex and other tools behave worse under a false TERM_PROGRAM.
+test('paneEnv never passes on anything that names this window or makes the terminal pose as VS Code', () => {
+  // Rex keeps a pane's environment for the pane's life; Codex and other tools behave worse under a false TERM_PROGRAM.
   for (const mode of ['auto', 'on', 'off', undefined]) {
     for (const claudeExtension of [true, false]) {
       for (const local of [true, false]) {
-        const env = core.terminalEnv({ mode, claudeExtension, local })
+        const env = core.paneEnv({ mode, claudeExtension, local })
         if (env === undefined) continue
         assert.deepStrictEqual(Object.keys(env), ['CLAUDE_CODE_AUTO_CONNECT_IDE'])
         for (const name of Object.keys(env)) {
@@ -275,13 +275,13 @@ test('performVerdict: only a program of the same user on this computer, and only
 
 test('fileVerdict: a file is opened only for a requester on this computer, from a pane on this computer', () => {
   const unix = { kind: 'peer', transport: 'unix', uid: 501 }
-  assert.strictEqual(core.fileVerdict({ principal: unix, blockHostId: 'h1', serverHostId: 'h1' }), null)
-  assert.strictEqual(core.fileVerdict({ principal: unix, blockHostId: undefined, serverHostId: 'h1' }), null) // the pane is not one this window knows
-  assert.strictEqual(core.fileVerdict({ principal: unix, blockHostId: 'h2', serverHostId: null }), null) // the server gave no host: nothing to compare
-  const far = core.fileVerdict({ principal: unix, blockHostId: 'h2', serverHostId: 'h1' })
+  assert.strictEqual(core.fileVerdict({ principal: unix, paneHostId: 'h1', serverHostId: 'h1' }), null)
+  assert.strictEqual(core.fileVerdict({ principal: unix, paneHostId: undefined, serverHostId: 'h1' }), null) // the pane is not one this window knows
+  assert.strictEqual(core.fileVerdict({ principal: unix, paneHostId: 'h2', serverHostId: null }), null) // the server gave no host: nothing to compare
+  const far = core.fileVerdict({ principal: unix, paneHostId: 'h2', serverHostId: 'h1' })
   assert.ok(far.code === 'refused' && /^That file is on another computer/.test(far.message))
   for (const principal of [{ kind: 'peer', transport: 'tcp', uid: 501 }, { kind: 'peer', uid: 501 }, undefined]) {
-    assert.strictEqual(core.fileVerdict({ principal, blockHostId: 'h1', serverHostId: 'h1' }).code, 'refused')
+    assert.strictEqual(core.fileVerdict({ principal, paneHostId: 'h1', serverHostId: 'h1' }).code, 'refused')
   }
 })
 
@@ -328,14 +328,14 @@ test('urlForLog and requesterForLog: enough to recognise a request, nothing that
   assert.ok(!core.requesterForLog({ principal: { display: 'a' + chr(10) + 'b' } }).includes(chr(10)))
 })
 
-test('eventAction: the whole table of terminal events, for owner and viewer, with and without a stream', () => {
+test('eventAction: the whole table of pane events, for owner and viewer, with and without a stream', () => {
   // [event, owned and no stream, owned with a stream, not owned and no stream, not owned with a stream]
   const table = [
     ['process_changed', 'info', 'info', 'info', 'info'],
     ['program_status_changed', 'info', 'info', 'info', 'info'],
     ['program_status_removed', 'info', 'info', 'info', 'info'],
     ['title_changed', 'info', 'info', 'info', 'info'],
-    ['bell', 'bell', 'bell', 'bell', 'bell'], // a mark only, so every window that lists the terminal shows it
+    ['bell', 'bell', 'bell', 'bell', 'bell'], // a mark only, so every window that lists the pane shows it
     ['progress_report', 'progress', 'progress', 'progress', 'progress'],
     ['desktop_notification', 'notify', 'notify', 'ignore', 'ignore'], // shown once: by the owner
     ['clipboard_written', 'clipboard', 'ignore', 'ignore', 'ignore'], // VS Code's emulator copies what it reads from a stream
@@ -359,16 +359,16 @@ test('eventAction: the whole table of terminal events, for owner and viewer, wit
     cases.forEach((c, i) => assert.strictEqual(core.eventAction(name, c), want[i], `${name} ${JSON.stringify(c)}`))
   }
   assert.strictEqual(core.eventAction('bell'), 'bell')
-  // A terminal another client owns is in use there: its bell is that client's to show, and every other event is treated as for any terminal this window does not own.
+  // A pane another client owns is in use there: its bell is that client's to show, and every other event is treated as for any pane this window does not own.
   for (const stream of [false, true]) {
     assert.strictEqual(core.eventAction('bell', { owned: false, stream, elsewhere: true }), 'ignore')
-    assert.strictEqual(core.eventAction('bell', { owned: false, stream, elsewhere: false }), 'bell', 'a terminal nobody owns is marked')
+    assert.strictEqual(core.eventAction('bell', { owned: false, stream, elsewhere: false }), 'bell', 'a pane nobody owns is marked')
     for (const [name, , , notOwned, notOwnedStream] of table) {
       if (name !== 'bell') assert.strictEqual(core.eventAction(name, { owned: false, stream, elsewhere: true }), stream ? notOwnedStream : notOwned, String(name))
     }
   }
   assert.strictEqual(core.eventAction('desktop_notification'), 'ignore', 'who owns it is not known: not shown')
-  // Nothing with an effect outside the status bar is ever done by a window that does not own the terminal.
+  // Nothing with an effect outside the status bar is ever done by a window that does not own the pane.
   for (const [name] of table) assert.ok(['info', 'bell', 'progress', 'ignore'].includes(core.eventAction(name, { owned: false, stream: false })), String(name))
 })
 
@@ -445,12 +445,12 @@ test('notificationText: what a program sent, made harmless', () => {
   assert.ok(!core.notificationText('zsh', '', ('[a]'.repeat(99) + '](x)').repeat(3)).includes(']('))
 })
 
-test('notifyGate: one per terminal every two seconds, and no line twice from one terminal within five', () => {
+test('notifyGate: one per pane every two seconds, and no line twice from one pane within five', () => {
   const allow = core.notifyGate()
   assert.strictEqual(allow('b1', 'one', 0), true)
-  assert.strictEqual(allow('b1', 'two', 100), false, 'the same terminal, too soon')
-  assert.strictEqual(allow('b2', 'three', 100), true, 'another terminal')
-  assert.strictEqual(allow('b3', 'one', 200), true, 'the same line from another terminal is that terminal\'s own request')
+  assert.strictEqual(allow('b1', 'two', 100), false, 'the same pane, too soon')
+  assert.strictEqual(allow('b2', 'three', 100), true, 'another pane')
+  assert.strictEqual(allow('b3', 'one', 200), true, 'the same line from another pane is that pane\'s own request')
   assert.strictEqual(allow('b1', 'one', 2100), false, 'the same line again within five seconds')
   assert.strictEqual(allow('b1', 'four', 2100), true)
   assert.strictEqual(allow('b1', 'one', 5000), true)
@@ -458,7 +458,7 @@ test('notifyGate: one per terminal every two seconds, and no line twice from one
   const two = core.notifyGate()
   const line = 'claude: Claude is waiting for your input'
   assert.deepStrictEqual([two('a', line, 0), two('b', line, 3000), two('a', line, 3500), two('b', line, 6000), two('a', line, 6000)], [true, true, false, false, true])
-  // A terminal's ID and a line are kept apart: one pair is never taken for another.
+  // A pane's ID and a line are kept apart: one pair is never taken for another.
   const apart = core.notifyGate({ perPaneMs: 0 })
   assert.deepStrictEqual([apart('a', 'b: x', 0), apart('a: b', 'x', 0), apart('a', 'b: x', 1)], [true, true, false])
   const burst = core.notifyGate()
@@ -496,6 +496,218 @@ test('package.json and README.md agree on the settings, their defaults and the v
   assert.strictEqual(props['rexTabs.claudeCode.autoConnect'].default, 'auto')
   assert.deepStrictEqual(props['rexTabs.claudeCode.autoConnect'].enum, ['auto', 'on', 'off'])
   assert.ok(readme.includes('`v' + manifest.version + '`'), `the README names the tag v${manifest.version}`)
+})
+
+test('stepTab, stepPane and tabPane: tabs go round by tab, panes inside their tab, and a tab shows the pane shown last', () => {
+  const list = core.panes(VIEW) // tab 1 with one pane, tab 2 with two, of which Rex has the second focused
+  const ids = (p) => (p ? p.paneId : null)
+  assert.deepStrictEqual(list.map((p) => core.paneNumber(p)), ['1', '2.1', '2.2'])
+  const three = list.concat([{ ...list[0], paneId: 'block:9', tabId: 'window:c', tab: 3 }])
+  // By tab: the pane Rex has focused in a tab, unless this window showed another one of it last.
+  assert.strictEqual(ids(core.stepTab(three, 'block:1', 1)), 'block:3')
+  assert.strictEqual(ids(core.stepTab(three, 'block:2', 1)), 'block:9', 'from either pane of tab 2 the next tab is tab 3')
+  assert.strictEqual(ids(core.stepTab(three, 'block:3', 1)), 'block:9')
+  assert.strictEqual(ids(core.stepTab(three, 'block:9', 1)), 'block:1', 'round at the end')
+  assert.strictEqual(ids(core.stepTab(three, 'block:1', -1)), 'block:9', 'and at the start')
+  assert.strictEqual(ids(core.stepTab(three, 'block:9', -1)), 'block:3', 'a step back is not a step forward')
+  assert.strictEqual(ids(core.stepTab(three, 'block:1', 2)), 'block:9')
+  assert.strictEqual(ids(core.stepTab(three, null, 1)), 'block:1', 'from nowhere, forward starts at the first tab')
+  assert.strictEqual(ids(core.stepTab(three, 'block:gone', -1)), 'block:9', 'and back at the last')
+  const last = new Map([['window:b', 'block:2']])
+  assert.strictEqual(ids(core.stepTab(three, 'block:1', 1, last)), 'block:2', 'the pane this window showed last in the tab')
+  assert.strictEqual(ids(core.stepTab(three, 'block:1', 1, new Map([['window:b', 'block:gone']]))), 'block:3', 'unless it is gone')
+  assert.strictEqual(ids(core.stepTab(list.slice(0, 1), 'block:1', 1)), 'block:1', 'a single tab is its own neighbour')
+  assert.strictEqual(core.stepTab([], 'block:1', 1), null)
+  assert.strictEqual(core.stepTab(undefined, null, -1), null)
+  // By pane: inside the tab only.
+  assert.strictEqual(ids(core.stepPane(three, 'block:2', 1)), 'block:3')
+  assert.strictEqual(ids(core.stepPane(three, 'block:3', 1)), 'block:2', 'round inside the tab, never on to the next one')
+  assert.strictEqual(ids(core.stepPane(three, 'block:2', -1)), 'block:3')
+  assert.strictEqual(ids(core.stepPane(three, 'block:1', 1)), 'block:1', 'a tab of one pane has nowhere to go')
+  assert.strictEqual(core.stepPane(three, 'block:gone', 1), null, 'no pane, no tab to stay in')
+  assert.strictEqual(core.stepPane(three, null, 1), null)
+  assert.strictEqual(core.stepPane(undefined, 'block:1', 1), null)
+  // By number.
+  assert.strictEqual(ids(core.tabPane(three, 1)), 'block:1')
+  assert.strictEqual(ids(core.tabPane(three, 2)), 'block:3', 'the pane Rex has focused in a split tab')
+  assert.strictEqual(ids(core.tabPane(three, 2, last)), 'block:2', 'or the one shown here last')
+  assert.strictEqual(ids(core.tabPane(three, -1)), 'block:9', '-1 is the last tab')
+  assert.strictEqual(core.tabPane(three, 4), null)
+  assert.strictEqual(core.tabPane(three, 0), null)
+  assert.strictEqual(core.tabPane([], -1), null)
+  const unfocused = list.map((p) => ({ ...p, focusedInTab: false }))
+  assert.strictEqual(ids(core.tabPane(unfocused, 2)), 'block:2', 'else the first pane of the tab')
+})
+
+test('ownAction: Rex\'s own action names, each with what this window does for it, and no others', () => {
+  assert.deepStrictEqual(core.ownAction('client.tab.new'), { does: 'newTab' })
+  assert.deepStrictEqual(core.ownAction('client.tab.next'), { does: 'nextTab' })
+  assert.deepStrictEqual(core.ownAction('client.tab.previous', {}), { does: 'previousTab' })
+  assert.deepStrictEqual(core.ownAction('pane.focus_next'), { does: 'nextPane' })
+  assert.deepStrictEqual(core.ownAction('pane.focus_previous'), { does: 'previousPane' })
+  assert.deepStrictEqual(core.ownAction('pane.close'), { does: 'closePane' })
+  assert.deepStrictEqual(core.ownAction('pane.go_to'), { does: 'goTo' })
+  assert.deepStrictEqual(core.ownAction('pane.go_to', 'block:7'), { does: 'goTo', paneId: 'block:7' }, 'the status bar passes the pane')
+  assert.deepStrictEqual(core.ownAction('pane.go_to', { paneId: 'block:7' }), { does: 'goTo' }, 'anything else is the list')
+  assert.deepStrictEqual(core.ownAction('client.tab.goto', { index: 3 }), { does: 'goToTab', number: 3 })
+  assert.deepStrictEqual(core.ownAction('client.tab.goto', { index: -1 }), { does: 'goToTab', number: -1 })
+  for (const none of [undefined, null, {}, { tab: 2 }]) assert.deepStrictEqual(core.ownAction('client.tab.goto', none), { does: 'goTo' }, `no tab named: the list (${JSON.stringify(none)})`)
+  for (const bad of ['3', 3, true, [3], 'block:7']) assert.strictEqual(core.ownAction('client.tab.goto', bad), null, `a tab given as ${JSON.stringify(bad)} and not as {index}`)
+  for (const bad of [{ index: 0 }, { index: -2 }, { index: 1.5 }, { index: '2' }, { index: null }]) assert.strictEqual(core.ownAction('client.tab.goto', bad), null, JSON.stringify(bad))
+  for (const d of ['right', 'down', 'left', 'up']) {
+    assert.deepStrictEqual(core.ownAction('pane.split', { direction: d }), { does: 'split', direction: d })
+    assert.deepStrictEqual(core.ownAction(`pane.split.${d}`), { does: 'split', direction: d })
+  }
+  assert.deepStrictEqual(core.ownAction('pane.split', { direction: 'auto' }), { does: 'split', direction: 'right' }, 'best fit is a split to the right here')
+  assert.deepStrictEqual(core.ownAction('pane.split.auto'), { does: 'split', direction: 'right' })
+  for (const bad of [undefined, {}, { direction: 'sideways' }, { direction: 1 }]) assert.strictEqual(core.ownAction('pane.split', bad), null, JSON.stringify(bad))
+  // Everything else is the server's to answer: its own actions, the Rex app's other ones, and nonsense.
+  for (const name of ['com.superlogical.terminal.clear', 'dev_layout', 'client.tab.close', 'client.find.open', 'pane.split.sideways', 'pane.splitright', 'pane.split.', 'PANE.CLOSE', '', 'constructor', '__proto__', 'toString']) {
+    assert.strictEqual(core.ownAction(name, { direction: 'right', index: 1 }), null, name)
+  }
+  for (const bad of [undefined, null, 7, {}, ['pane.close']]) assert.strictEqual(core.ownAction(bad), null, String(bad))
+  // The table of names is the one the lookup answers for, and every name in it is the Rex app's.
+  const names = core.OWN_ACTIONS.map((a) => a.name)
+  assert.strictEqual(new Set(names).size, names.length)
+  for (const a of core.OWN_ACTIONS) {
+    const args = a.name === 'client.tab.goto' ? { index: 1 } : a.name === 'pane.split' ? { direction: 'up' } : undefined
+    assert.ok(core.ownAction(a.name, args), `${a.name} is performed`)
+    assert.ok(/^(client\.tab|pane)\.[a-z_.]+$/.test(a.name) && a.title, `${a.name} has Rex's name and a title`)
+  }
+})
+
+test('splitRequest: a direction as Rex\'s session.new_split wants it', () => {
+  assert.deepStrictEqual(core.splitRequest('right'), { direction: 'horizontal', side: 'after' })
+  assert.deepStrictEqual(core.splitRequest('left'), { direction: 'horizontal', side: 'before' })
+  assert.deepStrictEqual(core.splitRequest('down'), { direction: 'vertical', side: 'after' })
+  assert.deepStrictEqual(core.splitRequest('up'), { direction: 'vertical', side: 'before' })
+})
+
+test('pickableActions: the configuration file\'s actions and the titled ones of a block type', () => {
+  const actions = [
+    { name: 'com.superlogical.terminal.blob_read', kind: 'block', description: 'Read a blob.' },
+    { name: 'com.superlogical.terminal.clear', kind: 'block', title: 'Clear Terminal' },
+    { name: 'dev_layout', kind: 'lua', description: 'Three panes.', source: 'init.lua:12' },
+    { name: 'titled', kind: 'lua', title: '  My Layout ' },
+    { name: 'com.example.blank', kind: 'block', title: '   ' },
+    { name: '', kind: 'lua' },
+    { kind: 'lua', title: 'No name' },
+    null,
+    'text',
+  ]
+  assert.deepStrictEqual(core.pickableActions(actions), [
+    { name: 'com.superlogical.terminal.clear', title: 'Clear Terminal', description: '', lua: false },
+    { name: 'dev_layout', title: 'dev_layout', description: 'Three panes.', lua: true },
+    { name: 'titled', title: 'My Layout', description: '', lua: true },
+  ])
+  for (const none of [undefined, null, {}, 'x', []]) assert.deepStrictEqual(core.pickableActions(none), [])
+})
+
+test('rootOf and rootNamed: the workspace folder a directory is in, and the one a key binding names', () => {
+  const roots = [
+    { name: 'api', path: '/w/api' },
+    { name: 'web', path: '/w/web' },
+    { name: 'pkg', path: '/w/api/pkg' },
+    { name: 'Web', path: '/x/Web' },
+  ]
+  const name = (r) => (r ? r.name : null)
+  assert.strictEqual(name(core.rootOf(roots, '/w/api')), 'api', 'the folder itself')
+  assert.strictEqual(name(core.rootOf(roots, '/w/api/src/x')), 'api')
+  assert.strictEqual(name(core.rootOf(roots, '/w/api/pkg/lib')), 'pkg', 'the innermost folder that holds it')
+  assert.strictEqual(core.rootOf(roots, '/w/apix'), null, 'a name that only starts the same is another directory')
+  assert.strictEqual(core.rootOf(roots, '/elsewhere'), null)
+  assert.strictEqual(core.rootOf(roots, ''), null)
+  assert.strictEqual(core.rootOf([], '/w/api'), null)
+  assert.strictEqual(core.rootOf(undefined, '/w/api'), null)
+  assert.strictEqual(name(core.rootNamed(roots, 'api')), 'api')
+  assert.strictEqual(name(core.rootNamed(roots, 'API')), 'api', 'whatever the case, when that names one folder')
+  assert.strictEqual(core.rootNamed(roots, 'web').path, '/w/web', 'the exact name first')
+  assert.strictEqual(core.rootNamed(roots, 'WEB'), null, 'two folders differ only in case: neither')
+  assert.strictEqual(name(core.rootNamed(roots, '/w/api/pkg')), 'pkg', 'by path')
+  assert.strictEqual(name(core.rootNamed(roots, 1)), 'api', 'by place, counted from 1')
+  assert.strictEqual(name(core.rootNamed(roots, 4)), 'Web')
+  for (const none of [0, 5, -1, 1.5, '', 'nope', null, undefined, {}, true]) assert.strictEqual(core.rootNamed(roots, none), null, String(none))
+})
+
+test('versionAtLeast: VS Code\'s version against the one a feature needs', () => {
+  assert.strictEqual(core.versionAtLeast('1.146.0', 1, 146), true)
+  assert.strictEqual(core.versionAtLeast('1.150.2', 1, 146), true)
+  assert.strictEqual(core.versionAtLeast('1.146.0-insider', 1, 146), true)
+  assert.strictEqual(core.versionAtLeast('2.0.0', 1, 146), true)
+  assert.strictEqual(core.versionAtLeast('1.145.9', 1, 146), false)
+  assert.strictEqual(core.versionAtLeast('1.80.0', 1, 146), false)
+  assert.strictEqual(core.versionAtLeast('0.999.0', 1, 146), false)
+  for (const bad of ['', 'latest', null, undefined, 146]) assert.strictEqual(core.versionAtLeast(bad, 1, 146), false, String(bad))
+})
+
+test('plainMessage: words that are not the extension\'s own, made fit for a notification', () => {
+  assert.strictEqual(core.plainMessage('init.lua:4: cannot deploy [retry](command:workbench.action.terminal.sendSequence?x)'), 'init.lua:4: cannot deploy [retry] (command:workbench.action.terminal.sendSequence?x)', 'no link')
+  assert.strictEqual(core.plainMessage('a $(zap) b'), 'a $ (zap) b', 'no icon')
+  assert.strictEqual(core.plainMessage(`one\ntwo${chr(0x1b)}[31m ${chr(0x200b)}three${chr(0x202e)}`), 'one two [31m three', 'no control or invisible characters')
+  assert.strictEqual(core.plainMessage(`]${chr(0x200b)}(command:x)`), '] (command:x)', 'the two characters cannot be brought together by what is removed')
+  assert.strictEqual(Array.from(core.plainMessage('x'.repeat(1000))).length, 300)
+  assert.ok(core.plainMessage('x'.repeat(1000)).endsWith('…'))
+  for (const [given, want] of [[null, ''], [undefined, ''], [7, '7'], ['  spaced  ', 'spaced']]) assert.strictEqual(core.plainMessage(given), want)
+})
+
+test('package.json, core.js, extension.js and README.md agree on the commands, which carry Rex\'s names, and no key is set', () => {
+  const root = path.join(__dirname, '..')
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
+  const source = fs.readFileSync(path.join(root, 'extension.js'), 'utf8')
+  const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8')
+  const contributed = manifest.contributes.commands.map((c) => c.command)
+  const titles = new Map(manifest.contributes.commands.map((c) => [c.command, c.title]))
+  assert.strictEqual(new Set(contributed).size, contributed.length, 'no command is listed twice')
+  for (const c of manifest.contributes.commands) assert.ok(c.title && c.category === 'Rex', `${c.command} has a title and the Rex category`)
+
+  // Rex's own actions: the command is "rexTabs." and Rex's name, and the title is Rex's.
+  const own = core.OWN_ACTIONS
+  for (const a of own) assert.strictEqual(titles.get(`rexTabs.${a.name}`), a.title, `rexTabs.${a.name} is titled as Rex titles ${a.name}`)
+  const needArgs = own.filter((a) => a.needsArgs).map((a) => `rexTabs.${a.name}`)
+  assert.deepStrictEqual(needArgs, ['rexTabs.pane.split'], 'the one that does nothing without an argument')
+  assert.strictEqual(titles.get('rexTabs.com.superlogical.terminal.clear'), 'Clear Terminal', 'the terminal\'s own action, under Rex\'s name and title')
+  // "Go to Tab" for each of the first nine, which the Keyboard Shortcuts editor needs.
+  const count = Number((/^const TAB_COMMANDS = (\d+)/m.exec(source) || [])[1])
+  assert.strictEqual(count, 9)
+  const numbered = Array.from({ length: count }, (_, i) => `rexTabs.client.tab.goto.${i + 1}`)
+  numbered.forEach((id, i) => assert.strictEqual(titles.get(id), `Go to Tab ${i + 1}`))
+  // The extension's own, which Rex has no action for.
+  const extensionOnly = ['link', 'unlink', 'runAction', 'menu', 'reconnect', 'showLog'].map((n) => `rexTabs.${n}`)
+  const expected = [...own.map((a) => `rexTabs.${a.name}`), ...numbered, 'rexTabs.com.superlogical.terminal.clear', ...extensionOnly]
+  assert.deepStrictEqual(contributed.slice().sort(), expected.slice().sort(), 'package.json lists exactly these')
+  // What activate() registers: the table, the nine, the terminal's clear, and those named one by one.
+  assert.ok(/core\.OWN_ACTIONS\.map\(\(a\) => command\(a\.name,/.test(source), 'activate() registers Rex\'s actions from the table')
+  assert.ok(/Array\.from\(\{ length: TAB_COMMANDS \}, \(_, i\) => command\(`client\.tab\.goto\.\$\{i \+ 1\}`/.test(source), 'and the nine numbered ones')
+  assert.ok(/^const CLEAR_ACTION = 'com\.superlogical\.terminal\.clear'/m.test(source) && /command\(CLEAR_ACTION,/.test(source), 'and the terminal\'s clear')
+  const byName = Array.from(source.matchAll(/^\s+command\('(\w+)',/gm), (m) => `rexTabs.${m[1]}`)
+  assert.deepStrictEqual(byName.slice().sort(), extensionOnly.slice().sort(), 'and its own commands, nothing else')
+
+  // No default keys: a person binds what they want.
+  assert.strictEqual(manifest.contributes.keybindings, undefined, 'the extension sets no keys')
+  // Left out of the Command Palette: the nine numbered commands, and the one that needs an argument.
+  const hidden = manifest.contributes.menus.commandPalette
+  assert.deepStrictEqual(hidden.map((h) => h.command).sort(), numbered.concat(needArgs).sort())
+  for (const h of hidden) assert.strictEqual(h.when, 'false')
+  // A key bound to any command is handled by VS Code while a terminal has the focus.
+  const defaults = manifest.contributes.configurationDefaults
+  assert.deepStrictEqual(Object.keys(defaults), ['terminal.integrated.commandsToSkipShell'], 'no other default of VS Code is changed')
+  assert.deepStrictEqual(defaults['terminal.integrated.commandsToSkipShell'].slice().sort(), contributed.slice().sort(), 'every command, and nothing else')
+
+  // The README names every command: by title in its table, by ID in the section on keys.
+  const table = /^## Commands$([\s\S]*?)^## /m.exec(readme)
+  const keys = /^## Keyboard shortcuts$([\s\S]*?)^## /m.exec(readme)
+  assert.ok(table && keys, 'the README has a Commands and a Keyboard shortcuts section')
+  for (const c of manifest.contributes.commands) {
+    if (numbered.includes(c.command)) continue
+    assert.ok(table[1].includes(`Rex: ${c.title}`), `the README's table has "Rex: ${c.title}"`)
+    assert.ok(keys[1].includes('`' + c.command + '`'), `the README names ${c.command}`)
+  }
+  assert.ok(keys[1].includes('`rexTabs.client.tab.goto.1` to `rexTabs.client.tab.goto.9`'), 'and the nine numbered ones as a range')
+  // The example bindings use commands and conditions that exist.
+  for (const m of keys[1].matchAll(/"command": "(rexTabs\.[\w.]+)"/g)) assert.ok(contributed.includes(m[1]), `${m[1]} in the README's example`)
+  const conditions = (/^const CONTEXT_KEYS = \[([^\]]*)\]/m.exec(source) || ['', ''])[1].split(',').map((x) => x.trim().replace(/'/g, ''))
+  assert.deepStrictEqual(conditions, ['linked', 'tabActive'])
+  for (const m of readme.matchAll(/"when": "([^"]*)"/g)) for (const w of m[1].matchAll(/\brexTabs\.(\w+)/g)) assert.ok(conditions.includes(w[1]), `rexTabs.${w[1]} in a "when" of the README is a condition the extension sets`)
 })
 
 test('historyLines: the scrollback VS Code keeps, or its default when the setting is not a count', () => {

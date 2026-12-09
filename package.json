@@ -1,8 +1,8 @@
 {
   "name": "rex-tabs",
   "displayName": "Rex Tabs",
-  "description": "Unofficial. Shows a Rex session in VS Code: each pane opens as a VS Code terminal, and the session's tabs sit in the status bar.",
-  "version": "0.4.0",
+  "description": "Unofficial. Shows a Rex session in VS Code: its tabs open as VS Code terminals and are listed in the status bar.",
+  "version": "0.5.0",
   "publisher": "jasperchan",
   "icon": "icon.png",
   "private": true,
@@ -46,18 +46,128 @@
         "category": "Rex"
       },
       {
-        "command": "rexTabs.newTab",
+        "command": "rexTabs.client.tab.new",
         "title": "New Tab",
         "category": "Rex"
       },
       {
-        "command": "rexTabs.openPane",
-        "title": "Open a Pane…",
+        "command": "rexTabs.client.tab.next",
+        "title": "Show Next Tab",
         "category": "Rex"
       },
       {
-        "command": "rexTabs.closePane",
-        "title": "Close the Focused Pane",
+        "command": "rexTabs.client.tab.previous",
+        "title": "Show Previous Tab",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.client.tab.goto",
+        "title": "Go to Tab",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.client.tab.goto.1",
+        "title": "Go to Tab 1",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.client.tab.goto.2",
+        "title": "Go to Tab 2",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.client.tab.goto.3",
+        "title": "Go to Tab 3",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.client.tab.goto.4",
+        "title": "Go to Tab 4",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.client.tab.goto.5",
+        "title": "Go to Tab 5",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.client.tab.goto.6",
+        "title": "Go to Tab 6",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.client.tab.goto.7",
+        "title": "Go to Tab 7",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.client.tab.goto.8",
+        "title": "Go to Tab 8",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.client.tab.goto.9",
+        "title": "Go to Tab 9",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.pane.go_to",
+        "title": "Go to Anything…",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.pane.focus_next",
+        "title": "Focus Next Pane",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.pane.focus_previous",
+        "title": "Focus Previous Pane",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.pane.split",
+        "title": "Split Pane",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.pane.split.right",
+        "title": "Split Pane Right",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.pane.split.down",
+        "title": "Split Pane Down",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.pane.split.left",
+        "title": "Split Pane Left",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.pane.split.up",
+        "title": "Split Pane Up",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.pane.split.auto",
+        "title": "Split Pane Best Fit",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.pane.close",
+        "title": "Close Pane",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.com.superlogical.terminal.clear",
+        "title": "Clear Terminal",
+        "category": "Rex"
+      },
+      {
+        "command": "rexTabs.runAction",
+        "title": "Run Action…",
         "category": "Rex"
       },
       {
@@ -76,6 +186,50 @@
         "category": "Rex"
       }
     ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "rexTabs.client.tab.goto.1",
+          "when": "false"
+        },
+        {
+          "command": "rexTabs.client.tab.goto.2",
+          "when": "false"
+        },
+        {
+          "command": "rexTabs.client.tab.goto.3",
+          "when": "false"
+        },
+        {
+          "command": "rexTabs.client.tab.goto.4",
+          "when": "false"
+        },
+        {
+          "command": "rexTabs.client.tab.goto.5",
+          "when": "false"
+        },
+        {
+          "command": "rexTabs.client.tab.goto.6",
+          "when": "false"
+        },
+        {
+          "command": "rexTabs.client.tab.goto.7",
+          "when": "false"
+        },
+        {
+          "command": "rexTabs.client.tab.goto.8",
+          "when": "false"
+        },
+        {
+          "command": "rexTabs.client.tab.goto.9",
+          "when": "false"
+        },
+        {
+          "command": "rexTabs.pane.split",
+          "when": "false"
+        }
+      ]
+    },
     "terminal": {
       "profiles": [
         {
@@ -83,6 +237,40 @@
           "title": "Rex",
           "icon": "terminal"
         }
+      ]
+    },
+    "configurationDefaults": {
+      "terminal.integrated.commandsToSkipShell": [
+        "rexTabs.link",
+        "rexTabs.unlink",
+        "rexTabs.client.tab.new",
+        "rexTabs.client.tab.next",
+        "rexTabs.client.tab.previous",
+        "rexTabs.client.tab.goto",
+        "rexTabs.client.tab.goto.1",
+        "rexTabs.client.tab.goto.2",
+        "rexTabs.client.tab.goto.3",
+        "rexTabs.client.tab.goto.4",
+        "rexTabs.client.tab.goto.5",
+        "rexTabs.client.tab.goto.6",
+        "rexTabs.client.tab.goto.7",
+        "rexTabs.client.tab.goto.8",
+        "rexTabs.client.tab.goto.9",
+        "rexTabs.pane.go_to",
+        "rexTabs.pane.focus_next",
+        "rexTabs.pane.focus_previous",
+        "rexTabs.pane.split",
+        "rexTabs.pane.split.right",
+        "rexTabs.pane.split.down",
+        "rexTabs.pane.split.left",
+        "rexTabs.pane.split.up",
+        "rexTabs.pane.split.auto",
+        "rexTabs.pane.close",
+        "rexTabs.com.superlogical.terminal.clear",
+        "rexTabs.runAction",
+        "rexTabs.menu",
+        "rexTabs.reconnect",
+        "rexTabs.showLog"
       ]
     },
     "configuration": {
@@ -101,7 +289,7 @@
           ],
           "enumDescriptions": [
             "Link a workspace to a Rex session only when you run the Link command.",
-            "When a workspace with no link opens, link it to the Rex session named after its folder, creating that session if there is none. If a session has that name but none of its panes is in the folder, you are asked first. Not done in remote windows, because the Rex server is the one on this computer."
+            "When a workspace with no link opens, link it to the Rex session named after its folder (its first folder, if it has several), creating that session if there is none. If a session has that name but none of its panes is in the workspace, you are asked first. Not done in remote windows, because the Rex server is the one on this computer."
           ],
           "default": "off",
           "markdownDescription": "Whether a workspace is linked to a Rex session without being asked."
@@ -111,23 +299,23 @@
           "default": "${workspaceFolderBasename}",
           "markdownDescription": "The label given to a Rex session this extension creates. `${workspaceFolderBasename}` is the folder's name and `${parentFolderBasename}` the name of the folder above it, so `code/${workspaceFolderBasename}` keeps these sessions apart from ones you name by hand. An existing session is never renamed."
         },
-        "rexTabs.restorePanes": {
+        "rexTabs.restoreTabs": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "When a window opens, reopen the Rex panes it was showing last time, as long as they still exist in Rex."
+          "markdownDescription": "When a window opens, reopen the Rex tabs it was showing last time, as long as they still exist in Rex."
         },
-        "rexTabs.paneLocation": {
+        "rexTabs.tabLocation": {
           "type": "string",
           "enum": [
             "editor",
             "panel"
           ],
           "enumDescriptions": [
-            "Open Rex panes as terminal tabs in the editor area.",
-            "Open Rex panes in the terminal panel."
+            "Open Rex tabs as terminal tabs in the editor area.",
+            "Open Rex tabs in the terminal panel."
           ],
           "default": "editor",
-          "markdownDescription": "Where a Rex pane opens when you click its tab in the status bar."
+          "markdownDescription": "Where a Rex tab opens when you click it in the status bar or open it with a command."
         },
         "rexTabs.notifications": {
           "type": "boolean",

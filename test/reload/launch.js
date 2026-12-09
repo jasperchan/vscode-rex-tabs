@@ -5,11 +5,11 @@
  * Opens a throwaway VS Code profile with the extension and the driver in test/reload/driver, both
  * loaded from source and with real storage, and checks from outside, through the Rex server:
  *   1. after "Reload Window" the three terminals that were open, and typed in, come back;
- *   2. a restored tab does not take a terminal away from another client that owns it, and the
- *      window owns again, with nothing typed, the terminals that were its own before the reload;
- *   3. typing into a restored tab reaches its terminal, and makes this window the one in use;
- *   4. after "Restart Extension Host" there are still exactly three tabs, all live. Before
- *      anything is typed the window owns again the terminals no other client has a claim on, and
+ *   2. a restored terminal does not take a pane away from another client that owns it, and the
+ *      window owns again, with nothing typed, the panes that were its own before the reload;
+ *   3. typing into a restored terminal reaches its pane, and makes this window the one in use;
+ *   4. after "Restart Extension Host" there are still exactly three terminals, all live. Before
+ *      anything is typed the window owns again the panes no other client has a claim on, and
  *      leaves alone the one Rex handed back to the client that had taken it earlier.
  * Needs a running local Rex server. Creates and removes its own session, "rexlink-test-reload"
  * ("rexlink-test-<word>-reload" with REX_TABS_TEST_TAG=<word>, so that two checkouts can run it at once).
@@ -59,14 +59,14 @@ async function state(link, sessionId) {
   const view = await link.call('session.view', { session_id: sessionId })
   const out = []
   for (const p of core.panes(view)) {
-    const size = await link.blockCall(sessionId, p.blockId, 'size')
-    const text = (await link.blockCall(sessionId, p.blockId, 'format', { format: 'text', trim: true })).content || ''
-    out.push({ blockId: p.blockId, cols: size.columns, rows: size.rows, owner: size.owner, text })
+    const size = await link.paneCall(sessionId, p.paneId, 'size')
+    const text = (await link.paneCall(sessionId, p.paneId, 'format', { format: 'text', trim: true })).content || ''
+    out.push({ paneId: p.paneId, cols: size.columns, rows: size.rows, owner: size.owner, text })
   }
   return out
 }
 
-const describe = (blocks, me) => blocks.map((b) => `${short(b.blockId)} ${b.cols}x${b.rows} ${b.owner == null ? 'nobody' : b.owner === me ? 'outside client' : 'VS Code'}`).join(', ')
+const describe = (blocks, me) => blocks.map((b) => `${short(b.paneId)} ${b.cols}x${b.rows} ${b.owner == null ? 'nobody' : b.owner === me ? 'outside client' : 'VS Code'}`).join(', ')
 
 /**
  * The clients attached to the session that are VS Code windows running the extension. A window is
@@ -106,67 +106,67 @@ async function lookUntil(link, sessionId, ms, settled) {
       { env: { ...process.env, REX_TABS_TEST_DIR: DIR }, stdio: 'ignore' },
     )
 
-    // 1: three terminals open. Take the second one over from here, as another Rex client would.
+    // 1: three terminals open. Take the second pane over from here, as another Rex client would.
     await waitForFile('ready1', 90000)
     const session = ((await link.call('session.list')).sessions || []).find((s) => s.label === LABEL)
     if (!session) throw new Error('the extension did not create the session')
     await link.watchSession(session.session_id)
     const before = await state(link, session.session_id)
-    check('three Rex terminals exist before the reload', before.length === 3, describe(before, link.clientId))
+    check('three panes exist before the reload', before.length === 3, describe(before, link.clientId))
     const windowBefore = await windows(link, session.session_id)
-    const taken = before[1].blockId
-    // The driver typed in each terminal, so all three are the window's own. The two that stay so are the ones it has to own again after the reload.
-    const kept = before.filter((b) => b.blockId !== taken && windowBefore.includes(b.owner))
-    check('before the reload the window owns the terminals it typed in', windowBefore.length === 1 && before.every((b) => windowBefore.includes(b.owner)), describe(before, link.clientId))
+    const taken = before[1].paneId
+    // The driver typed in each terminal, so all three panes are the window's own. The two that stay so are the ones it has to own again after the reload.
+    const kept = before.filter((b) => b.paneId !== taken && windowBefore.includes(b.owner))
+    check('before the reload the window owns the panes it typed in', windowBefore.length === 1 && before.every((b) => windowBefore.includes(b.owner)), describe(before, link.clientId))
     await link.call('session.own_block', { session_id: session.session_id, block_ids: [taken], mode: 'take' })
-    await link.blockCall(session.session_id, taken, 'resize', { columns: 97, rows: 31 })
+    await link.paneCall(session.session_id, taken, 'resize', { columns: 97, rows: 31 })
     await sleep(500) // the window hears of the new owner and notes it in its saved list
     fs.writeFileSync(path.join(DIR, 'go1'), '')
 
     // 2: after the reload, with nothing typed and nothing clicked. The window is a new client to Rex now.
     await waitForFile('ready2', 60000)
-    const ownedBy = (blocks, vs, ids) => ids.length > 0 && ids.every((id) => blocks.some((b) => b.blockId === id && b.owner != null && b.owner !== link.clientId && vs.includes(b.owner)))
-    const keptIds = kept.map((b) => b.blockId)
+    const ownedBy = (blocks, vs, ids) => ids.length > 0 && ids.every((id) => blocks.some((b) => b.paneId === id && b.owner != null && b.owner !== link.clientId && vs.includes(b.owner)))
+    const keptIds = kept.map((b) => b.paneId)
     const after = await lookUntil(link, session.session_id, 10000, (blocks, vs) => ownedBy(blocks, vs, keptIds))
     const reloaded = after.blocks
-    const mine = reloaded.find((b) => b.blockId === taken)
-    check('a restored tab leaves a terminal owned by another client alone', !!mine && mine.owner === link.clientId && mine.cols === 97 && mine.rows === 31, describe(reloaded, link.clientId))
+    const mine = reloaded.find((b) => b.paneId === taken)
+    check('a restored terminal leaves a pane owned by another client alone', !!mine && mine.owner === link.clientId && mine.cols === 97 && mine.rows === 31, describe(reloaded, link.clientId))
     check('the window is a new client after the reload', after.vs.length === 1 && !windowBefore.includes(after.vs[0]), `${after.vs.length} window client(s)`)
-    check('after the reload the window owns again the terminals that were its own, with nothing typed', keptIds.length === 2 && ownedBy(reloaded, after.vs, keptIds), describe(reloaded, link.clientId))
+    check('after the reload the window owns again the panes that were its own, with nothing typed', keptIds.length === 2 && ownedBy(reloaded, after.vs, keptIds), describe(reloaded, link.clientId))
     fs.writeFileSync(path.join(DIR, 'go2'), '')
 
-    // 3: typed into each restored tab
+    // 3: typed into each restored terminal
     await waitForFile('ready3', 60000)
     const typed = await state(link, session.session_id)
-    // A pane the window took back keeps the size it had, or gets the size of its tab in this window. Before the
-    // reload a tab behind another one can hold an older size (from before its editor group was split), so the
-    // sizes are compared with what typing in the tab gives. What must never appear is a size from neither.
+    // A pane the window took back keeps the size it had, or gets the size of its terminal in this window. Before the
+    // reload a terminal behind another one can hold an older size (from before its editor group was split), so the
+    // sizes are compared with what typing in the terminal gives. What must never appear is a size from neither.
     const sizeOk = kept.every((was) => {
-      const then = reloaded.find((b) => b.blockId === was.blockId)
-      const own = typed.find((b) => b.blockId === was.blockId)
+      const then = reloaded.find((b) => b.paneId === was.paneId)
+      const own = typed.find((b) => b.paneId === was.paneId)
       return !!then && ((then.cols === was.cols && then.rows === was.rows) || (!!own && then.cols === own.cols && then.rows === own.rows))
     })
-    check('and taking them back left each at the size it had or at its tab\'s own size', sizeOk, `before: ${describe(kept, link.clientId)}; after the reload: ${describe(reloaded.filter((b) => keptIds.includes(b.blockId)), link.clientId)}; after typing: ${describe(typed.filter((b) => keptIds.includes(b.blockId)), link.clientId)}`)
-    check('typing into each restored tab reaches its Rex terminal', typed.every((b, i) => new RegExp(`^after-reload-${i + 1}$`, 'm').test(b.text)), typed.map((b, i) => `${i + 1}: ${/^after-reload-\d$/m.test(b.text) ? 'yes' : 'no'}`).join(', '))
-    const retaken = typed.find((b) => b.blockId === taken)
-    check('typing in a tab makes this window the terminal\'s owner again', !!retaken && retaken.owner != null && retaken.owner !== link.clientId, describe(typed, link.clientId))
+    check('and taking them back left each at the size it had or at its terminal\'s own size', sizeOk, `before: ${describe(kept, link.clientId)}; after the reload: ${describe(reloaded.filter((b) => keptIds.includes(b.paneId)), link.clientId)}; after typing: ${describe(typed.filter((b) => keptIds.includes(b.paneId)), link.clientId)}`)
+    check('typing into each restored terminal reaches its pane', typed.every((b, i) => new RegExp(`^after-reload-${i + 1}$`, 'm').test(b.text)), typed.map((b, i) => `${i + 1}: ${/^after-reload-\d$/m.test(b.text) ? 'yes' : 'no'}`).join(', '))
+    const retaken = typed.find((b) => b.paneId === taken)
+    check('typing in a terminal makes this window the pane\'s owner again', !!retaken && retaken.owner != null && retaken.owner !== link.clientId, describe(typed, link.clientId))
     fs.writeFileSync(path.join(DIR, 'go3'), '')
 
-    // 4: after the extension host restart, before anything is typed. Every terminal was the window's own when it
-    // restarted. When an owner's connection ends, Rex passes its terminal to the connected client that claimed it
-    // most recently before: for the terminal taken in step 1 that is this client, which never gave its claim up.
+    // 4: after the extension host restart, before anything is typed. Every pane was the window's own when it
+    // restarted. When an owner's connection ends, Rex passes its pane to the connected client that claimed it
+    // most recently before: for the pane taken in step 1 that is this client, which never gave its claim up.
     // The other two have no such client and are nobody's, so the window takes those back.
     await waitForFile('ready4', 60000)
     const untyped = await lookUntil(link, session.session_id, 10000, (blocks, vs) => ownedBy(blocks, vs, keptIds))
-    check('after an extension host restart the window owns again the terminals no other client has a claim on, with nothing typed', keptIds.length === 2 && ownedBy(untyped.blocks, untyped.vs, keptIds), describe(untyped.blocks, link.clientId))
-    const handedBack = untyped.blocks.find((b) => b.blockId === taken)
-    check('and leaves alone the terminal Rex handed back to the client that had taken it before', !!handedBack && handedBack.owner === link.clientId, describe(untyped.blocks, link.clientId))
+    check('after an extension host restart the window owns again the panes no other client has a claim on, with nothing typed', keptIds.length === 2 && ownedBy(untyped.blocks, untyped.vs, keptIds), describe(untyped.blocks, link.clientId))
+    const handedBack = untyped.blocks.find((b) => b.paneId === taken)
+    check('and leaves alone the pane Rex handed back to the client that had taken it before', !!handedBack && handedBack.owner === link.clientId, describe(untyped.blocks, link.clientId))
     fs.writeFileSync(path.join(DIR, 'go4'), '')
 
-    // 5: typed into each tab after the restart
+    // 5: typed into each terminal after the restart
     await waitForFile('ready5', 60000)
     const restarted = await state(link, session.session_id)
-    check('after an extension host restart, typing still reaches every terminal', restarted.every((b, i) => new RegExp(`^after-restart-${i + 1}$`, 'm').test(b.text)), restarted.map((b, i) => `${i + 1}: ${/^after-restart-\d$/m.test(b.text) ? 'yes' : 'no'}`).join(', '))
+    check('after an extension host restart, typing still reaches every pane', restarted.every((b, i) => new RegExp(`^after-restart-${i + 1}$`, 'm').test(b.text)), restarted.map((b, i) => `${i + 1}: ${/^after-restart-\d$/m.test(b.text) ? 'yes' : 'no'}`).join(', '))
 
     const log = fs.readFileSync(path.join(DIR, 'driver.log'), 'utf8')
     const counts = [...log.matchAll(/^-- (.*)\n {3}terminals: (.*)$/gm)].map((m) => [m[1], m[2] === '(none)' ? 0 : m[2].split(' | ').length, m[2]])
@@ -176,7 +176,10 @@ async function lookUntil(link, sessionId, ms, settled) {
     const layouts = log.split(/^-- /m).slice(1).map((part) => [part.split('\n')[0], part.split('\n').filter((l) => /^ {3}group \d+ tabs:/.test(l)).map((l) => l.trim().replace(/\*/g, '')).join('; ')])
     const [first, ...later] = layouts
     check('before the reload one terminal sits in a second editor group', !!first && /group 1 tabs: [^;]*\|[^;]*; group 2 tabs: \S/.test(first[1]), first ? first[1] : 'no snapshot')
-    for (const [title, layout] of later) check(`tabs are in the same editor groups: ${title}`, layout === first[1], layout)
+    // By the number of tabs in each group, not by their names: a terminal is named after the program in its pane,
+    // which at the moment of a snapshot can be a command that is still running.
+    const shape = (layout) => layout.replace(/tabs: ([^;]*)/g, (_, tabs) => `${tabs.trim() === '(none)' ? 0 : tabs.split('|').length} tab(s)`)
+    for (const [title, layout] of later) check(`tabs are in the same editor groups: ${title}`, shape(layout) === shape(first[1]), layout)
     console.log('\n' + log.trim())
   } catch (err) {
     check('the run completed', false, err.message)
