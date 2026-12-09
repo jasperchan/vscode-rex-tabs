@@ -1742,12 +1742,26 @@ test('flow: output is handed on in bursts with a pause between them, not as one 
   const link = await connect({ socketPath: srv.sock })
   const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: true, flow: { every: 1e9, high: 1e9, burst: 20000, burstMs: 30 } })
   const E = emulator(term)
-  const times = []
-  term.on('data', (b) => times.push([Date.now(), b.length]))
+  // A burst is what is handed on between two pauses of the reading. Counted that way and not by the clock, so
+  // that a machine that stalls in the middle of one piece of output does not make one burst look like two.
+  const bursts = [] // [when it began, bytes]
+  let resumed = true
+  const unpause = term._unpause
+  term._unpause = function (why) {
+    const was = this.paused
+    const result = unpause.call(this, why)
+    if (was && !this.paused) resumed = true
+    return result
+  }
+  term.on('data', (b) => {
+    if (resumed) bursts.push([performance.now(), 0])
+    resumed = false
+    bursts[bursts.length - 1][1] += b.length
+  })
   await sleep(100)
   await settled(term, E) // bursts are paced only once the emulator has answered
-  await sleep(50)
-  times.length = 0
+  bursts.length = 0
+  resumed = true
   // 400 KB written by the server at once: 100 messages in one piece.
   const frames = []
   for (let n = 0; n < 100; n++) frames.push(frame(2, Buffer.from(`<${String(n).padStart(6, '0')}>`.padEnd(4000, '.'))))
@@ -1756,18 +1770,17 @@ test('flow: output is handed on in bursts with a pause between them, not as one 
   await waitUntil('all of it', 5000, () => chunkNumbers(E.text).length === 100)
   const took = Date.now() - t0
   assert.ok(inOrder(chunkNumbers(E.text), 100), 'every chunk arrived once, in order')
-  // No stretch of 25 ms brought more than one burst and what one socket read adds to it.
-  let most = 0
-  for (let i = 0; i < times.length; i++) {
-    let sum = 0
-    for (let k = i; k < times.length && times[k][0] - times[i][0] < 25; k++) sum += times[k][1]
-    most = Math.max(most, sum)
-  }
-  assert.ok(most <= 20000 + 65536, `the most within 25 ms: ${most} bytes`)
+  // No burst is more than `burst` bytes and what one socket read adds to them, and none begins sooner than
+  // burstMs after the one before it (less what a timer may be early by).
+  const sizes = bursts.map((x) => x[1])
+  const apart = bursts.slice(1).map((x, i) => Math.round(x[0] - bursts[i][0]))
+  assert.ok(bursts.length >= 5 && Math.max(...sizes) <= 20000 + 65536, `bursts of ${sizes.join(', ')} bytes`)
+  assert.ok(Math.min(...apart) >= 28, `bursts began ${apart.join(', ')} ms apart`)
   assert.ok(took >= 120, `400 KB in bursts of at least 20 KB, 30 ms apart, took ${took} ms`)
-  assert.deepStrictEqual([term.flow.holds, term.flow.drops, term.paused], [0, 0, false])
+  assert.deepStrictEqual([term.flow.holds, term.flow.drops], [0, 0])
   // Output slower than that is not paused at all.
   await sleep(100) // past the pause after the last burst
+  assert.strictEqual(term.paused, false, 'the pause after the last burst is over')
   let paused = false
   const watch = setInterval(() => (paused = paused || term.paused), 1)
   sendChunks(stream, 60, 2000, 10) // 6 KB in 30 ms

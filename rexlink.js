@@ -1163,6 +1163,9 @@ class OutputFlow {
     this.term._pause(PAUSE_BURST)
     this.burstTimer = setTimeout(() => {
       this.burstTimer = null
+      // The pause ends this burst, whatever the clock says. A timer can fire a fraction of a millisecond early;
+      // the next output would then count as part of the burst just paused for, and two bursts would arrive as one.
+      this.burstStart = -Infinity
       this.term._unpause(PAUSE_BURST)
     }, Math.max(1, Math.ceil(this.burstStart + this.burstMs - now)))
     if (this.burstTimer.unref) this.burstTimer.unref()
