@@ -1082,6 +1082,16 @@ const waitUntil = async (what, ms, cond) => {
   }
 }
 
+/**
+ * The first paint has reached the emulator and, if it answers by itself, its first answer has been taken. The
+ * flow tests start from there. A fixed wait alone is not enough for that on a slow machine, and before the
+ * first answer nothing is held or paced.
+ */
+const settled = async (term, E) => {
+  await waitUntil('the first paint and its query', 5000, () => /\x1b\[\?\d+\$p/.test(E.text))
+  if (E.auto) await waitUntil("the emulator's first answer", 5000, () => term.flow.proven)
+}
+
 test('stream: pause() stops the reading and resume() carries on where it stopped, with nothing lost', async () => {
   let stream
   const { srv, m } = await mockRex((c) => {
@@ -1204,6 +1214,7 @@ test('flow: a query goes where it changes nothing, inside a piece of output if n
   const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: false, flow: { every: 1000 } })
   const E = emulator(term)
   await sleep(100)
+  await settled(term, E)
   const L = (text) => Buffer.from(text, 'utf8').toString('latin1') // as E.text has it
   const q = (n) => `\x1b[?${2000000 + n}$p`
   let n = 0 // queries so far, the one after the paint included
@@ -1259,6 +1270,7 @@ test('flow: the answers are taken out of the input', async () => {
   const E = emulator(term)
   E.auto = false
   await sleep(100)
+  await settled(term, E)
   // The paint is followed by a query straight away: the first answer shows that the emulator answers at all.
   assert.strictEqual(E.text, '\x1bcSCREEN\x1b[?2000000$p')
   assert.deepStrictEqual([term.flow.proven, term.flow.unacked, term.flow.open], [false, E.text.length, 1])
@@ -1371,6 +1383,7 @@ test('flow: an emulator that does not keep up is not waited for: output is dropp
   const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: true, flow: { every: 4000, high: 40000, low: 12000, gapMs: 150, stallMs: 5000, redrawMs: 0, probeMs: 120, notice: '[skipping]' } })
   const E = emulator(term)
   await sleep(100)
+  await settled(term, E)
   E.auto = false
   const stop = sendChunks(stream, 100000, 2000, 4) // a program that does not stop printing
   await waitUntil('the stream to be held', 3000, () => term.paused)
@@ -1473,6 +1486,7 @@ test('flow: a viewer never stops the reading; an emulator that never answers is 
       return pause.call(this, why)
     }
     await sleep(100)
+    await settled(term, E)
     if (what !== 'coarse') E.auto = false
     /** 1.6 MB at once, as a flood arrives: 400 messages in one write. */
     const flood = () => stream.socket.write(Buffer.concat(Array.from({ length: 400 }, (_, n) => frame(2, Buffer.from(`<${String(n).padStart(6, '0')}>`.padEnd(4000, '.'))))))
@@ -1681,10 +1695,12 @@ test('flow: the paints come as without it, each followed by a query; one that is
   const term = await link.openTerminal({ sessionId: 's', blockId: 'b', own: true, flow: { every: 4000, high: 40000, low: 12000, gapMs: 100, redrawMs: 0, probeMs: 100 } })
   const E = emulator(term)
   await sleep(80)
+  await settled(term, E)
   // Painted on the alternate screen; the program leaves it: painted again, as without flow control.
   stream.send(2, Buffer.from('redraw\x1b[?10', 'latin1'))
   stream.send(2, Buffer.from('49lprompt$ ', 'latin1'))
   await sleep(80)
+  await waitUntil('the repaint and its query', 5000, () => E.log.join('').includes('\x1b[?2000001$p'))
   assert.strictEqual(E.log.join(''), '<open>\x1bc\x1b[?1049h\x1b[HEDITOR\x1b[?2000000$predraw\x1b[?1049lprompt$ <screen>\x1bcPRIMARY1\x1b[?2000001$p')
   assert.deepStrictEqual(term.lastPaint, { reason: 'screen', bytes: 10 })
   // refresh() while output arrives: held, replayed after the paint, and painted once more when the stream is quiet.
@@ -1729,6 +1745,8 @@ test('flow: output is handed on in bursts with a pause between them, not as one 
   const times = []
   term.on('data', (b) => times.push([Date.now(), b.length]))
   await sleep(100)
+  await settled(term, E) // bursts are paced only once the emulator has answered
+  await sleep(50)
   times.length = 0
   // 400 KB written by the server at once: 100 messages in one piece.
   const frames = []
