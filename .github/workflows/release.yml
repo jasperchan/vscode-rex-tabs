@@ -1,9 +1,29 @@
 name: Release
 
-# Pushing a tag such as v0.3.0 tests the code, builds the VSIX and publishes it as a GitHub release.
+# Pushing a tag such as v0.3.0 tests the code, builds the VSIX, publishes it as a GitHub release and
+# then sends that same file to the two registries: the Visual Studio Marketplace and Open VSX.
+#
+# Running the workflow by hand with a tag does only the last part: it sends the file of an existing
+# GitHub release to the registries. That is for a release made before a registry was set up, and
+# for one whose upload failed. A registry that already has the version leaves it as it is.
+#
+# Neither registry needs a stored token. Each one trusts this repository and this workflow file
+# (Trusted Publishing), which the owner of the publisher sets up once on the registry's own site.
+# The one exception is the very first version of an extension on Open VSX; see that job.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "An existing release tag, such as v0.4.0, whose VSIX is sent to the registries"
+        required: true
+        type: string
+      registry:
+        description: "Which registry to send it to"
+        type: choice
+        options: [both, marketplace, open-vsx]
+        default: both
 
 permissions:
   contents: read
@@ -11,6 +31,7 @@ permissions:
 jobs:
   release:
     name: Build and publish to GitHub Releases
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write # to create the release
@@ -49,3 +70,89 @@ jobs:
           case "$TAG" in *-*) flags+=(--prerelease) ;; esac
           gh release create "$TAG" "rex-tabs-$VERSION.vsix" "rex-tabs-$VERSION.vsix.sha256" \
             --repo "$GITHUB_REPOSITORY" --title "Rex Tabs $VERSION" --generate-notes --verify-tag "${flags[@]}"
+
+  marketplace:
+    name: Publish to the Visual Studio Marketplace
+    needs: release
+    # After a release made by a tag, or alone when started by hand. The Marketplace takes no version
+    # with a suffix (v0.4.0-rc.1), so such a tag stops at the GitHub release.
+    if: >-
+      ${{ !cancelled()
+      && (needs.release.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.release.result == 'skipped'))
+      && !contains(inputs.tag || github.ref_name, '-')
+      && inputs.registry != 'open-vsx' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # Trusted Publishing: GitHub vouches for this repository and workflow, so no token is stored
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Fetch the VSIX of the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::not a release tag: $TAG"; exit 1 ;;
+          esac
+          version="${TAG#v}"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern "rex-tabs-$version.vsix" --pattern "rex-tabs-$version.vsix.sha256"
+          (cd dist && shasum -a 256 -c "rex-tabs-$version.vsix.sha256")
+          echo "VSIX=dist/rex-tabs-$version.vsix" >> "$GITHUB_ENV"
+      - name: Publish to the Marketplace
+        # A version the Marketplace already has is left alone, so the job can be run again.
+        run: npx vsce publish --oidc --skip-duplicate --packagePath "$VSIX"
+
+  open-vsx:
+    name: Publish to Open VSX
+    needs: release
+    # As for the Marketplace. VS Code does not install a version with a suffix, so it is not sent here either.
+    if: >-
+      ${{ !cancelled()
+      && (needs.release.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.release.result == 'skipped'))
+      && !contains(inputs.tag || github.ref_name, '-')
+      && inputs.registry != 'marketplace' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # Trusted Publishing, as above
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Fetch the VSIX of the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::not a release tag: $TAG"; exit 1 ;;
+          esac
+          version="${TAG#v}"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern "rex-tabs-$version.vsix" --pattern "rex-tabs-$version.vsix.sha256"
+          (cd dist && shasum -a 256 -c "rex-tabs-$version.vsix.sha256")
+          echo "VSIX=dist/rex-tabs-$version.vsix" >> "$GITHUB_ENV"
+      - name: Publish to Open VSX
+        # Open VSX trusts this workflow only for an extension that already has a version there, so
+        # an extension's very first version needs an access token, stored as the secret OVSX_PAT.
+        # A stored token is used whenever there is one. Once the extension is registered for
+        # Trusted Publishing on open-vsx.org, delete the secret and the token.
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: npx ovsx publish "$VSIX" --trusted-publishing --skip-duplicate
