@@ -478,7 +478,7 @@ npm run package               # writes rex-tabs-<version>.vsix
 ```
 
 Every push runs the unit tests on Linux and macOS and builds the package. Pushing a tag that
-matches the version in `package.json` (`v0.5.0`) publishes that package as a GitHub release and
+matches the version in `package.json` (`v0.5.1`) publishes that package as a GitHub release and
 then sends the same file to the Visual Studio Marketplace and to Open VSX.
 
 ## Credits and licence
