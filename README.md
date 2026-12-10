@@ -5,6 +5,8 @@
 Unofficial. Shows a [Rex](https://www.superlogical.com/rex) session in VS Code: its tabs open as
 VS Code terminals and are listed in the status bar.
 
+![One Rex session shown in Rex and in VS Code at the same time: a command typed in VS Code runs in the Rex pane, a tab made from the command palette appears in Rex, and a tab started or closed in Rex appears or closes in VS Code.](media/demo.gif)
+
 This is a community project. It is not affiliated with or endorsed by Superlogical, who make Rex.
 It is a client for a Rex server you already run; it contains no part of Rex.
 

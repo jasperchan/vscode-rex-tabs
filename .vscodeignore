@@ -4,6 +4,7 @@
 .gitignore
 .vscodeignore
 design/**
+media/**
 test/**
 PROTOCOL-NOTES.md
 package-lock.json
