@@ -1,7 +1,5 @@
 # Rex Tabs for VS Code
 
-<img src="icon.png" alt="" width="96" align="right">
-
 Unofficial. Shows a [Rex](https://www.superlogical.com/rex) session in VS Code: its tabs open as
 VS Code terminals and are listed in the status bar.
 
@@ -478,7 +476,7 @@ npm run package               # writes rex-tabs-<version>.vsix
 ```
 
 Every push runs the unit tests on Linux and macOS and builds the package. Pushing a tag that
-matches the version in `package.json` (`v0.5.1`) publishes that package as a GitHub release and
+matches the version in `package.json` (`v0.5.2`) publishes that package as a GitHub release and
 then sends the same file to the Visual Studio Marketplace and to Open VSX.
 
 ## Credits and licence
